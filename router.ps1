@@ -628,7 +628,7 @@ function Invoke-Migrate {
         $labelEntries = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
         $alreadyMappedBytes = Get-PropertySum -Items $labelEntries -PropertyName 'Bytes'
     }
-    [long]$targetBytes = [Math]::Max(0, ($requestedBytes - $alreadyMappedBytes))
+    [long]$targetBytes = [Math]::Max([long]0, ([long]$requestedBytes - [long]$alreadyMappedBytes))
     if ($targetBytes -eq 0) {
         Write-Section '迁移计划'
         Write-Host "逻辑包标签：$PlanLabel"
