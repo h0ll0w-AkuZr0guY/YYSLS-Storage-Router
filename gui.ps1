@@ -4,7 +4,8 @@ param(
     [string]$StoreRoot = '',
     [switch]$NoAutoElevate,
     [switch]$HeadlessInventory,
-    [string]$RenderPreviewPath = ''
+    [string]$RenderPreviewPath = '',
+    [string]$RenderPreviewPackage = ''
 )
 
 Set-StrictMode -Version 2.0
@@ -55,6 +56,7 @@ $script:StoreRoot = Resolve-DefaultStoreRoot $StoreRoot $script:GameRoot
 $script:BackendProcess = $null
 $script:BackendStage = ''
 $script:PendingPackage = $null
+$script:PendingOfficialDownload = $null
 $script:CurrentInventory = @()
 $script:SelectedPackage = $null
 $script:RenderPreviewPath = $RenderPreviewPath
@@ -230,8 +232,11 @@ function Get-PackageInventory {
         if ($waiting.ContainsKey($definition.Key)) { $state = '等待下载' }
         if ($downloading.ContainsKey($definition.Key)) { $state = '下载中' }
         if ($isInstalled) { $state = '已下载' }
-        if ($mappedBytes -gt 0 -and $mappedBytes -lt $sizeBytes) { $state = '部分等量映射' }
-        if ($mappedBytes -ge $sizeBytes -and $sizeBytes -gt 0) { $state = '已等量映射' }
+        if ($mappedBytes -gt 0 -and -not $isInstalled) {
+            $state = if ($mappedBytes -ge $sizeBytes -and $sizeBytes -gt 0) { '已腾出空间，待下载' } else { '部分腾出，待下载' }
+        }
+        elseif ($mappedBytes -gt 0 -and $mappedBytes -lt $sizeBytes) { $state = '部分等量映射' }
+        elseif ($mappedBytes -ge $sizeBytes -and $sizeBytes -gt 0) { $state = '已等量映射' }
 
         $inventory += [pscustomobject]@{
             Key          = $definition.Key
@@ -433,6 +438,13 @@ $auditButton.Size = New-Object Drawing.Size(132, 28)
 $auditButton.Anchor = 'Top,Right'
 $auditButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 154), 82)
 $configPanel.Controls.Add($auditButton)
+
+$acceptUpdatesButton = New-Object Windows.Forms.Button
+$acceptUpdatesButton.Text = '接受官方更新'
+$acceptUpdatesButton.Size = New-Object Drawing.Size(132, 28)
+$acceptUpdatesButton.Anchor = 'Top,Right'
+$acceptUpdatesButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 296), 82)
+$configPanel.Controls.Add($acceptUpdatesButton)
 
 $warningPanel = New-Object Windows.Forms.Panel
 $warningPanel.Dock = 'Top'
@@ -636,7 +648,7 @@ function Append-Log {
 
 function Set-UiBusy {
     param([bool]$Busy, [string]$Message = '')
-    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $auditButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
+    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $auditButton, $acceptUpdatesButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
         $control.Enabled = -not $Busy
     }
     $progressBar.Style = if ($Busy) { 'Marquee' } else { 'Blocks' }
@@ -676,7 +688,7 @@ function Populate-PackageGrid {
         $rowIndex = $packageGrid.Rows.Add($package.Name, $package.SizeText, $package.State, $package.MappingText)
         $row = $packageGrid.Rows[$rowIndex]
         $row.Tag = $package
-        if ($package.State -eq '已等量映射') {
+        if ($package.State -in @('已等量映射', '已腾出空间，待下载')) {
             $row.DefaultCellStyle.ForeColor = $colorSuccess
         }
         elseif ($package.State -eq '未下载') {
@@ -714,7 +726,7 @@ function Show-MappingForPackage {
     }
 
     [long]$remainingBytes = [Math]::Max([long]0, ([long]$Package.SizeBytes - $existingBytes))
-    if ($Package.Installed -and $remainingBytes -gt 0) {
+    if ($remainingBytes -gt 0) {
         $planned = @(Select-PhysicalContainers $remainingBytes)
         foreach ($file in $planned) {
             [void]$mappingGrid.Rows.Add(
@@ -725,16 +737,22 @@ function Show-MappingForPackage {
                 (Join-Path $paths.PayloadPath $file.Name))
         }
     }
-    elseif (-not $Package.Installed -and $existing.Count -eq 0) {
-        [void]$mappingGrid.Rows.Add('待下载', '—', $Package.SizeText, '官方尚未下载此逻辑包', '等待直写实验结论')
-    }
-
     $mappedText = if ($existingBytes -gt 0) { "，已映射 $(Format-Bytes $existingBytes)" } else { '' }
     $mappingHeader.Text = "物理容器映射 · $($Package.Name) $($Package.SizeText)$mappedText"
-    $migrateButton.Enabled = $Package.Installed -and $remainingBytes -gt 0 -and ($null -eq $script:BackendProcess)
+    $migrateButton.Text = if ($Package.Installed) { '一键迁移并校验' } else { '腾出空间并下载' }
+    $migrateButton.Enabled = $remainingBytes -gt 0 -and ($null -eq $script:BackendProcess)
     $verifyButton.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
     $restoreButton.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
-    $statusLabel.Text = if ($Package.Installed) { '已生成等量完整容器映射' } else { '此包尚未下载；可先打开官方启动器' }
+    $acceptUpdatesButton.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
+    $statusLabel.Text = if ($Package.Installed) {
+        '已生成等量完整容器映射'
+    }
+    elseif ($remainingBytes -gt 0) {
+        '可先迁出等量容器，为官方下载腾出源卷空间'
+    }
+    else {
+        '准备完成；请在官方启动器确认下载此包'
+    }
 }
 
 function Refresh-AllState {
@@ -760,7 +778,8 @@ function Build-BackendArguments {
     param(
         [Parameter(Mandatory = $true)][string]$Action,
         [Parameter(Mandatory = $true)]$Package,
-        [switch]$Execute
+        [switch]$Execute,
+        [switch]$AcceptUpdates
     )
     $arguments = @(
         '-NoLogo',
@@ -783,6 +802,7 @@ function Build-BackendArguments {
         $arguments += @('-MoveBytes', [string]$Package.SizeBytes)
     }
     if ($Execute) { $arguments += '-Execute' }
+    if ($AcceptUpdates) { $arguments += '-AcceptOfficialUpdates' }
     if ($Action -eq 'Migrate' -and $Execute) { $arguments += '-AcceptCompatibilityRisk' }
     return ($arguments -join ' ')
 }
@@ -792,12 +812,13 @@ function Start-BackendOperation {
         [Parameter(Mandatory = $true)][string]$Action,
         [Parameter(Mandatory = $true)]$Package,
         [switch]$Execute,
+        [switch]$AcceptUpdates,
         [string]$Stage = ''
     )
     if ($null -ne $script:BackendProcess) { throw '已有操作正在进行。' }
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = Build-BackendArguments -Action $Action -Package $Package -Execute:$Execute
+    $psi.Arguments = Build-BackendArguments -Action $Action -Package $Package -Execute:$Execute -AcceptUpdates:$AcceptUpdates
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -813,11 +834,62 @@ function Start-BackendOperation {
     Append-Log "$($Package.Name)：启动 $($script:BackendStage)。" $colorPrimary
 }
 
+function Save-OfficialDownloadBaseline {
+    param([Parameter(Mandatory = $true)]$Package)
+
+    $probePath = Join-Path $script:ProjectRoot 'download-probe.ps1'
+    if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) { throw "未找到下载探针：$probePath" }
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = @(
+        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', (Quote-ProcessArgument $probePath),
+        '-Action', 'Snapshot',
+        '-GameRoot', (Quote-ProcessArgument $script:GameRoot),
+        '-Package', $Package.Key
+    ) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $psi
+    if (-not $process.Start()) { throw '无法启动官方下载探针。' }
+    if (-not $process.WaitForExit(15000)) {
+        $process.Kill()
+        throw '保存官方下载基线超时。'
+    }
+    $output = $process.StandardOutput.ReadToEnd()
+    $errorOutput = $process.StandardError.ReadToEnd()
+    $exitCode = $process.ExitCode
+    $process.Dispose()
+    if (-not [string]::IsNullOrWhiteSpace($output)) { Append-Log $output.Trim() $colorMuted }
+    if ($exitCode -ne 0) { throw "保存官方下载基线失败：$errorOutput" }
+}
+
+function Open-OfficialLauncher {
+    $launcherPath = Join-Path (Join-Path $script:GameRoot 'Win32\deploy') 'launcher.exe'
+    if (-not (Test-Path -LiteralPath $launcherPath -PathType Leaf)) { throw "未找到官方启动器：$launcherPath" }
+    Start-Process -FilePath $launcherPath | Out-Null
+    Append-Log '已打开官方启动器。资源选择、下载与删除仍由官方完成。' $colorWarning
+}
+
 if (-not [string]::IsNullOrWhiteSpace($script:RenderPreviewPath)) {
     Append-Log "$script:AppTitle $script:AppVersion 视觉验收。"
     Refresh-AllState
     $form.Show()
     [Windows.Forms.Application]::DoEvents()
+    if (-not [string]::IsNullOrWhiteSpace($RenderPreviewPackage)) {
+        foreach ($row in $packageGrid.Rows) {
+            if ($null -ne $row.Tag -and $row.Tag.Key -eq $RenderPreviewPackage) {
+                $packageGrid.ClearSelection()
+                $row.Selected = $true
+                $packageGrid.CurrentCell = $row.Cells[0]
+                Show-MappingForPackage $row.Tag
+                break
+            }
+        }
+    }
     Update-ContentLayout
     [Windows.Forms.Application]::DoEvents()
     [Threading.Thread]::Sleep(400)
@@ -860,6 +932,7 @@ $backendTimer.Add_Tick({
     if (-not [string]::IsNullOrWhiteSpace($errorOutput)) { Append-Log $errorOutput.Trim() $colorDanger }
 
     if ($exitCode -ne 0) {
+        $script:PendingOfficialDownload = $null
         Set-UiBusy $false "$($package.Name)：$stage 失败"
         Append-Log "$($package.Name)：$stage 失败，退出码 $exitCode。" $colorDanger
         Refresh-AllState
@@ -870,6 +943,20 @@ $backendTimer.Add_Tick({
         Append-Log "$($package.Name)：迁移完成，开始完整 SHA-256 校验。" $colorSuccess
         Start-BackendOperation -Action 'Verify' -Package $package -Stage '自动校验'
         return
+    }
+
+    if ($stage -eq '自动校验' -and $null -ne $script:PendingOfficialDownload) {
+        try {
+            Save-OfficialDownloadBaseline $script:PendingOfficialDownload
+            Open-OfficialLauncher
+            Append-Log "$($script:PendingOfficialDownload.Name)：空间准备与基线保存完成，请在官方启动器中确认下载。" $colorSuccess
+        }
+        catch {
+            Append-Log $_.Exception.Message $colorDanger
+        }
+        finally {
+            $script:PendingOfficialDownload = $null
+        }
     }
 
     Set-UiBusy $false "$($package.Name)：$stage 完成"
@@ -891,6 +978,18 @@ $refreshButton.Add_Click({ Refresh-AllState })
 $auditButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
     try { Start-BackendOperation -Action 'Audit' -Package $script:SelectedPackage -Stage '映射环境检查' } catch { Append-Log $_.Exception.Message $colorDanger }
+})
+$acceptUpdatesButton.Add_Click({
+    if ($null -eq $script:SelectedPackage) { return }
+    $package = $script:SelectedPackage
+    $message = "仅在官方启动器已关闭，并且刚刚完成官方资源下载、更新或修复时使用。`r`n`r`n工具会先对「$($package.Name)」的源路径与扩展盘目标执行完整 SHA-256 一致性校验；通过后才把当前文件哈希记为新的可信基线，旧基线仍保留在历史记录中。继续吗？"
+    if ([Windows.Forms.MessageBox]::Show($message, '确认接受官方更新', 'YesNo', 'Warning') -ne 'Yes') { return }
+    try {
+        Start-BackendOperation -Action 'Verify' -Package $package -Execute -AcceptUpdates -Stage '接受官方更新'
+    }
+    catch {
+        Append-Log $_.Exception.Message $colorDanger
+    }
 })
 $previewButton.Add_Click({
     if ($null -ne $script:SelectedPackage) {
@@ -917,13 +1016,17 @@ $storeBrowseButton.Add_Click({
 $migrateButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
     $package = $script:SelectedPackage
-    if (-not $package.Installed) {
-        [Windows.Forms.MessageBox]::Show('该逻辑包尚未下载，当前版本不能迁移它。直写下载能力正在受控验证。', $script:AppTitle, 'OK', 'Information') | Out-Null
-        return
+    $isDownloadPreparation = -not $package.Installed
+    $message = if ($isDownloadPreparation) {
+        "将先把等量完整共享容器迁到：`r`n$script:StoreRoot`r`n`r`n这会为「$($package.Name)」的官方下载腾出源卷空间，但不会声称把该逻辑包全部定向到扩展卷。迁移与校验完成后将保存基线并打开官方启动器。继续吗？"
     }
-    $message = "将为「$($package.Name)」迁移等量完整官方容器到：`r`n$script:StoreRoot`r`n`r`n逻辑资源混存在容器中，这不是提取或改写单个包。继续吗？"
-    if ([Windows.Forms.MessageBox]::Show($message, '确认一键迁移', 'YesNo', 'Warning') -ne 'Yes') { return }
-    try { Start-BackendOperation -Action 'Migrate' -Package $package -Execute -Stage '迁移' } catch { Append-Log $_.Exception.Message $colorDanger }
+    else {
+        "将为「$($package.Name)」迁移等量完整官方容器到：`r`n$script:StoreRoot`r`n`r`n逻辑资源混存在容器中，这不是提取或改写单个包。继续吗？"
+    }
+    $caption = if ($isDownloadPreparation) { '确认腾出空间并准备下载' } else { '确认一键迁移' }
+    if ([Windows.Forms.MessageBox]::Show($message, $caption, 'YesNo', 'Warning') -ne 'Yes') { return }
+    $script:PendingOfficialDownload = if ($isDownloadPreparation) { $package } else { $null }
+    try { Start-BackendOperation -Action 'Migrate' -Package $package -Execute -Stage '迁移' } catch { $script:PendingOfficialDownload = $null; Append-Log $_.Exception.Message $colorDanger }
 })
 
 $verifyButton.Add_Click({
@@ -940,13 +1043,7 @@ $restoreButton.Add_Click({
 })
 
 $launcherButton.Add_Click({
-    $launcherPath = Join-Path (Join-Path $script:GameRoot 'Win32\deploy') 'launcher.exe'
-    if (-not (Test-Path -LiteralPath $launcherPath -PathType Leaf)) {
-        [Windows.Forms.MessageBox]::Show("未找到官方启动器：$launcherPath", $script:AppTitle, 'OK', 'Error') | Out-Null
-        return
-    }
-    Start-Process -FilePath $launcherPath | Out-Null
-    Append-Log '已打开官方启动器。关闭启动器后再执行迁移或恢复。' $colorWarning
+    try { Open-OfficialLauncher } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message, $script:AppTitle, 'OK', 'Error') | Out-Null }
 })
 
 $form.Add_FormClosing({
