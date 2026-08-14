@@ -17,6 +17,8 @@ param(
 
     [switch]$QuickVerify,
 
+    [string]$PlanLabel = '',
+
     [switch]$Interactive
 )
 
@@ -337,6 +339,28 @@ function Get-RoutedEntries {
     return @($Manifest.Entries | Where-Object { $_.Status -eq 'Routed' })
 }
 
+function Test-EntryPlanLabel {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    $property = $Entry.PSObject.Properties['PlanLabel']
+    if ($null -eq $property -or $null -eq $property.Value) { return $false }
+    return ([string]$property.Value).Equals($Label, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Select-RoutedEntries {
+    param(
+        [Parameter(Mandatory = $true)]$Manifest,
+        [string]$Label = ''
+    )
+
+    $entries = @(Get-RoutedEntries $Manifest)
+    if ([string]::IsNullOrWhiteSpace($Label)) { return $entries }
+    return @($entries | Where-Object { Test-EntryPlanLabel -Entry $_ -Label $Label })
+}
+
 function Get-Candidates {
     param(
         [Parameter(Mandatory = $true)]$Paths,
@@ -438,7 +462,8 @@ function Invoke-MigrateFile {
     param(
         [Parameter(Mandatory = $true)][IO.FileInfo]$File,
         [Parameter(Mandatory = $true)]$Manifest,
-        [Parameter(Mandatory = $true)]$Paths
+        [Parameter(Mandatory = $true)]$Paths,
+        [string]$Label = ''
     )
 
     $sourcePath = Get-NormalizedPath $File.FullName
@@ -450,6 +475,7 @@ function Invoke-MigrateFile {
         TargetPath          = $targetPath
         Bytes               = [long]$File.Length
         Sha256              = $null
+        PlanLabel           = $Label
         OriginalLastWriteUtc = $File.LastWriteTimeUtc.ToString('o')
         Status              = 'Copying'
         UpdatedUtc          = [DateTime]::UtcNow.ToString('o')
@@ -543,7 +569,19 @@ function Invoke-Migrate {
     Assert-Environment $Paths
     Assert-GameStopped $Paths.GameRoot
     $manifest = Read-Manifest $Paths -AllowMissing
-    $targetBytes = Get-RequestedMoveBytes
+    $requestedBytes = Get-RequestedMoveBytes
+    [long]$alreadyMappedBytes = 0
+    if (-not [string]::IsNullOrWhiteSpace($PlanLabel)) {
+        $labelEntries = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
+        $alreadyMappedBytes = Get-PropertySum -Items $labelEntries -PropertyName 'Bytes'
+    }
+    [long]$targetBytes = [Math]::Max(0, ($requestedBytes - $alreadyMappedBytes))
+    if ($targetBytes -eq 0) {
+        Write-Section '迁移计划'
+        Write-Host "逻辑包标签：$PlanLabel"
+        Write-Host "目标 $(Format-Bytes $requestedBytes) 已由现有映射满足（当前 $(Format-Bytes $alreadyMappedBytes)），不会重复迁移。" -ForegroundColor Green
+        return
+    }
     $candidates = @(Get-Candidates $Paths $manifest)
     $selected = @(Select-CandidatesBySize -Candidates $candidates -TargetBytes $targetBytes)
     [long]$selectedBytes = Get-PropertySum -Items $selected -PropertyName 'Length'
@@ -555,6 +593,12 @@ function Invoke-Migrate {
     }
 
     Write-Section '迁移计划'
+    if (-not [string]::IsNullOrWhiteSpace($PlanLabel)) {
+        Write-Host "逻辑包标签：$PlanLabel"
+        if ($alreadyMappedBytes -gt 0) {
+            Write-Host "已有映射：$(Format-Bytes $alreadyMappedBytes)；本次补足：$(Format-Bytes $targetBytes)"
+        }
+    }
     Write-Host "计划迁移：$($selected.Count) 个完整 .mpk 容器，共 $(Format-Bytes $selectedBytes)"
     Write-Host "目标位置：$($Paths.PayloadPath)"
     $selected | Select-Object Name, @{N = 'Size'; E = { Format-Bytes $_.Length } } | Format-Table -AutoSize
@@ -575,7 +619,7 @@ function Invoke-Migrate {
     }
 
     foreach ($file in $selected) {
-        Invoke-MigrateFile -File $file -Manifest $manifest -Paths $Paths
+        Invoke-MigrateFile -File $file -Manifest $manifest -Paths $Paths -Label $PlanLabel
     }
 
     Write-Section '迁移完成'
@@ -588,7 +632,7 @@ function Invoke-Verify {
 
     Assert-Environment $Paths -RequireStore
     $manifest = Read-Manifest $Paths
-    $routed = @(Get-RoutedEntries $manifest)
+    $routed = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
     if ($routed.Count -eq 0) {
         Write-Host '迁移清单中没有 Routed 条目。'
         return
@@ -684,7 +728,7 @@ function Invoke-Restore {
     Assert-Environment $Paths -RequireStore
     Assert-GameStopped $Paths.GameRoot
     $manifest = Read-Manifest $Paths
-    $routed = @(Get-RoutedEntries $manifest)
+    $routed = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
     if ($routed.Count -eq 0) {
         Write-Host '没有需要恢复的文件。'
         return
