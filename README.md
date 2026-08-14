@@ -83,6 +83,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
 
 “尚未下载的逻辑包直接写到扩展卷”目前仍处于受控兼容性实验，不会在稳定按钮中假装已经可用。官方补丁器决定每个资源条目写入哪个共享容器；只有实际下载证明它会持续跟随文件链接、且空间预检不会误判后，这项能力才会开放。现阶段的可靠路径是先迁移已存在的完整容器释放源卷空间，再由官方启动器补充下载。
 
+仓库内的只读 [`download-probe.ps1`](./download-probe.ps1) 可以保存下载前基线并比较下载结果，不会修改官方配置或资源。实验步骤和字段解释见 [`docs/DOWNLOAD-EXPERIMENT.md`](./docs/DOWNLOAD-EXPERIMENT.md)。
+
 ## 项目状态
 
 当前版本是面向真实安装结构验证的早期版本。首次迁移后请在 Issue 中附上以下非隐私信息：Windows 版本、官方启动器版本、迁移文件数、`Verify` 结果、启动器资源校验结果。不要上传账号、UDID、完整启动器日志或游戏目录截图中的个人信息。

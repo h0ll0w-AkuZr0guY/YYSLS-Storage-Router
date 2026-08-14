@@ -1,0 +1,46 @@
+# 官方补充下载兼容性实验
+
+## 目的
+
+验证官方启动器下载尚未安装的逻辑包时：
+
+1. 是否通过现有文件符号链接继续写入扩展卷；
+2. 是否会用新普通文件替换链接；
+3. 源卷空间预检使用哪个卷；
+4. 新增字节分别有多少落到源卷和扩展卷。
+
+## 已知事实
+
+- 官方日志会为每个逻辑包执行 `StageLauncherDownload:_check_fenbao_space`，其中 `available` 来自游戏目录所在卷。
+- 逻辑包会拆成大量条目写入共享 `Patch*.mpk`，不是一个逻辑包对应一个文件。当前安装有 300 个承担绝大多数容量的主容器，另有一批高编号小容器。
+- 当前 `sub_patchlist_mid_pvp.txt` 记录的“止戈”资源有 52,931 个条目；文件正文使用官方 `HEXB_` 编码。
+- 本项目不会解密私有清单、模拟私有下载协议、修改 `patch_conf.json`、改写 `Patch.mpkdb`，也不会自动操作账号或反作弊组件。
+
+因此，“把某个包的全部新增字节强制定向到另一卷”不能先验保证。可验证的安全路线是迁出现有完整容器以释放源卷空间，再让官方补丁器继续工作，并记录它是否跟随链接。
+
+## 操作步骤
+
+先保存基线：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\download-probe.ps1 `
+  -Action Snapshot -Package pvp -GameRoot 'D:\yysls'
+```
+
+仅在官方启动器中选择“止戈”并完成或暂停下载。随后比较：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\download-probe.ps1 `
+  -Action Compare -Package pvp -GameRoot 'D:\yysls' `
+  -ReportPath '.\.local\download-probe-pvp-report.json'
+```
+
+关键字段：
+
+- `ChangedRoutedBytes`：写入已有链接并实际落到扩展卷的净增字节；
+- `ChangedLocalBytes`：写入源卷普通容器的净增字节；
+- `LostLinkCount`：被启动器替换掉的链接数；
+- `GameFreeBytesDelta`：游戏所在卷可用空间变化；
+- `AfterPackageState`：官方 `patch_conf.json` 报告的下载状态。
+
+实验结束后还要运行 `router.ps1 -Action Verify` 做完整 SHA-256 与重解析点校验。只有链接保留、官方校验通过、游戏可进入，才能把该启动器版本记为“实验兼容”。这仍不等于官方书面许可或永久兼容承诺。
