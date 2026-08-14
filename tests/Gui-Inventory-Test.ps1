@@ -23,6 +23,10 @@ foreach ($package in $inventory) {
     if ([string]::IsNullOrWhiteSpace([string]$package.Name)) { throw "包 $($package.Key) 缺少显示名称。" }
     if ([long]($package.SizeBytes) -lt 0) { throw "包 $($package.Key) 的大小无效。" }
     if ([long]($package.MappedBytes) -lt 0) { throw "包 $($package.Key) 的映射大小无效。" }
+    if ([long]($package.MappedBytes) -gt 0) {
+        if ([string]$package.StorageAction -ne '释放 E') { throw "包 $($package.Key) 缺少直接释放扩展盘入口。" }
+        if ([string]$package.MappingText -notmatch '共享容器') { throw "包 $($package.Key) 没有明确共享容器语义。" }
+    }
 }
 
 $installedCount = @($inventory | Where-Object Installed).Count

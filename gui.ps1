@@ -14,7 +14,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:AppTitle = '燕云资源分盘助手'
-$script:AppVersion = '0.4.0'
+$script:AppVersion = '0.5.0'
 $script:ProjectRoot = Split-Path $MyInvocation.MyCommand.Path -Parent
 $script:RouterPath = Join-Path $script:ProjectRoot 'router.ps1'
 
@@ -151,6 +151,30 @@ function Read-ManifestSafe {
     }
 }
 
+function Get-EntryCurrentBytes {
+    param([Parameter(Mandatory = $true)]$Entry)
+
+    $targetProperty = $Entry.PSObject.Properties['TargetPath']
+    if ($null -ne $targetProperty -and
+        -not [string]::IsNullOrWhiteSpace([string]$targetProperty.Value) -and
+        (Test-Path -LiteralPath ([string]$targetProperty.Value) -PathType Leaf)) {
+        return [long](Get-Item -LiteralPath ([string]$targetProperty.Value) -Force).Length
+    }
+    $bytesProperty = $Entry.PSObject.Properties['Bytes']
+    if ($null -ne $bytesProperty -and $null -ne $bytesProperty.Value) {
+        return [long]$bytesProperty.Value
+    }
+    return [long]0
+}
+
+function Get-EntryCurrentBytesSum {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][array]$Entries)
+
+    [long]$sum = 0
+    foreach ($entry in $Entries) { $sum += Get-EntryCurrentBytes $entry }
+    return $sum
+}
+
 function Get-EntryPlanLabel {
     param([Parameter(Mandatory = $true)]$Entry)
     $property = $Entry.PSObject.Properties['PlanLabel']
@@ -219,7 +243,7 @@ function Get-PackageInventory {
             [long]$mappedByLabel[$label] = 0
             [int]$mappedCountByLabel[$label] = 0
         }
-        $mappedByLabel[$label] += [long]$entry.Bytes
+        $mappedByLabel[$label] += (Get-EntryCurrentBytes $entry)
         $mappedCountByLabel[$label] += 1
     }
 
@@ -240,11 +264,12 @@ function Get-PackageInventory {
         if ($waiting.ContainsKey($definition.Key)) { $state = '等待下载' }
         if ($downloading.ContainsKey($definition.Key)) { $state = '下载中' }
         if ($isInstalled) { $state = '已下载' }
-        if ($mappedBytes -gt 0 -and -not $isInstalled) {
-            $state = if ($mappedBytes -ge $sizeBytes -and $sizeBytes -gt 0) { '已腾出空间，待下载' } else { '部分腾出，待下载' }
+        if ($mappedBytes -gt 0) {
+            if ($downloading.ContainsKey($definition.Key)) { $state = '下载中 · 有腾挪' }
+            elseif ($waiting.ContainsKey($definition.Key)) { $state = '等待中 · 有腾挪' }
+            elseif ($isInstalled) { $state = '已下载 · 有腾挪' }
+            else { $state = '未安装 · 有腾挪' }
         }
-        elseif ($mappedBytes -gt 0 -and $mappedBytes -lt $sizeBytes) { $state = '部分等量映射' }
-        elseif ($mappedBytes -ge $sizeBytes -and $sizeBytes -gt 0) { $state = '已等量映射' }
 
         $inventory += [pscustomobject]@{
             Key          = $definition.Key
@@ -256,7 +281,8 @@ function Get-PackageInventory {
             State        = $state
             MappedBytes  = $mappedBytes
             MappedCount  = $mappedCount
-            MappingText  = if ($mappedBytes -gt 0) { "$mappedCount 个容器 / $(Format-Bytes $mappedBytes)" } else { '未映射' }
+            MappingText  = if ($mappedBytes -gt 0) { "$mappedCount 个共享容器 / $(Format-Bytes $mappedBytes)" } else { '无腾挪' }
+            StorageAction = if ($mappedBytes -gt 0) { '释放 E' } else { '—' }
             TargetText   = if ($mappedBytes -gt 0) { $paths.PayloadPath } else { '—' }
         }
     }
@@ -360,7 +386,7 @@ $titleLabel.Location = New-Object Drawing.Point(24, 15)
 $header.Controls.Add($titleLabel)
 
 $subtitleLabel = New-Object Windows.Forms.Label
-$subtitleLabel.Text = '选择逻辑包，按空间缺口规划完整官方容器，再安全迁移、校验与恢复'
+$subtitleLabel.Text = '逻辑包只用于标记腾挪批次；共享容器可迁移、校验，也可一键释放扩展盘'
 $subtitleLabel.ForeColor = [Drawing.Color]::FromArgb(199, 220, 224)
 $subtitleLabel.Font = $fontSubtitle
 $subtitleLabel.AutoSize = $true
@@ -463,7 +489,7 @@ $acceptUpdatesButton.Visible = $false
 $configPanel.Controls.Add($acceptUpdatesButton)
 
 $reconcileButton = New-Object Windows.Forms.Button
-$reconcileButton.Text = '保守协调残留'
+$reconcileButton.Text = '修复映射状态'
 $reconcileButton.Size = New-Object Drawing.Size(132, 28)
 $reconcileButton.Anchor = 'Top,Right'
 $reconcileButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 438), 82)
@@ -475,8 +501,8 @@ $verifyMenuItem = $toolsMenu.Items.Add('完整校验选中映射')
 $auditMenuItem = $toolsMenu.Items.Add('检查全部映射环境')
 [void]$toolsMenu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
 $acceptUpdatesMenuItem = $toolsMenu.Items.Add('接受选中包的官方更新')
-$reconcileMenuItem = $toolsMenu.Items.Add('保守协调选中包残留')
-$restoreMenuItem = $toolsMenu.Items.Add('恢复选中包到游戏盘')
+$reconcileMenuItem = $toolsMenu.Items.Add('修复选中批次的断链或重复副本')
+$restoreMenuItem = $toolsMenu.Items.Add('释放选中批次的扩展盘占用')
 
 $toolsButton = New-Object Windows.Forms.Button
 $toolsButton.Text = '工具与恢复 ▾'
@@ -493,7 +519,7 @@ $form.Controls.Add($warningPanel)
 $warningPanel.BringToFront()
 
 $warningLabel = New-Object Windows.Forms.Label
-$warningLabel.Text = '说明：逻辑包资源混存于官方 Patch*.mpk，不拆包、不改索引；未下载包仅在源卷不足“包体 + 2 GiB 缓冲”时腾出缺口。'
+$warningLabel.Text = '重要：左侧包名只是“当时为谁腾空间”的批次标签；右侧 Patch*.mpk 是混装共享容器，不能按包名整文件删除。'
 $warningLabel.ForeColor = [Drawing.Color]::FromArgb(126, 82, 18)
 $warningLabel.AutoSize = $true
 $warningLabel.Location = New-Object Drawing.Point(24, 14)
@@ -531,7 +557,7 @@ $verifyButton.Visible = $false
 $footer.Controls.Add($verifyButton)
 
 $restoreButton = New-Object Windows.Forms.Button
-$restoreButton.Text = '恢复选中包'
+$restoreButton.Text = '释放扩展盘'
 $restoreButton.Size = New-Object Drawing.Size(122, 40)
 $restoreButton.Location = New-Object Drawing.Point(436, 18)
 $restoreButton.Visible = $false
@@ -613,11 +639,18 @@ $packageGrid.GridColor = $colorBorder
 [void]$packageGrid.Columns.Add('PackageName', '包体')
 [void]$packageGrid.Columns.Add('Size', '官方大小')
 [void]$packageGrid.Columns.Add('State', '状态')
-[void]$packageGrid.Columns.Add('Mapping', '物理映射')
-$packageGrid.Columns['PackageName'].Width = 105
+[void]$packageGrid.Columns.Add('Mapping', '腾挪批次')
+$storageActionColumn = New-Object Windows.Forms.DataGridViewButtonColumn
+$storageActionColumn.Name = 'StorageAction'
+$storageActionColumn.HeaderText = '操作'
+$storageActionColumn.UseColumnTextForButtonValue = $false
+$storageActionColumn.FlatStyle = 'Standard'
+[void]$packageGrid.Columns.Add($storageActionColumn)
+$packageGrid.Columns['PackageName'].Width = 76
 $packageGrid.Columns['Size'].Width = 82
-$packageGrid.Columns['State'].Width = 100
+$packageGrid.Columns['State'].Width = 118
 $packageGrid.Columns['Mapping'].AutoSizeMode = 'Fill'
+$packageGrid.Columns['StorageAction'].Width = 76
 $contentSplit.Panel1.Controls.Add($packageGrid)
 $packageGrid.BringToFront()
 
@@ -631,7 +664,7 @@ $rightSplit.Panel2.BackColor = $colorSurface
 $contentSplit.Panel2.Controls.Add($rightSplit)
 
 $mappingHeader = New-Object Windows.Forms.Label
-$mappingHeader.Text = '物理容器映射'
+$mappingHeader.Text = '共享容器腾挪明细'
 $mappingHeader.Font = $fontSection
 $mappingHeader.ForeColor = $colorText
 $mappingHeader.Dock = 'Top'
@@ -754,11 +787,18 @@ function Populate-PackageGrid {
     $packageGrid.Rows.Clear()
     $script:CurrentInventory = @(Get-PackageInventory)
     foreach ($package in $script:CurrentInventory) {
-        $rowIndex = $packageGrid.Rows.Add($package.Name, $package.SizeText, $package.State, $package.MappingText)
+        $rowIndex = $packageGrid.Rows.Add($package.Name, $package.SizeText, $package.State, $package.MappingText, $package.StorageAction)
         $row = $packageGrid.Rows[$rowIndex]
         $row.Tag = $package
-        if ($package.State -in @('已等量映射', '已腾出空间，待下载')) {
+        $row.Cells['StorageAction'].ToolTipText = if ($package.MappedCount -gt 0) {
+            '把这个腾挪批次的共享容器安全搬回游戏盘，并删除扩展盘副本'
+        }
+        else { '当前没有扩展盘映射' }
+        if ($package.MappedCount -gt 0 -and $package.Installed) {
             $row.DefaultCellStyle.ForeColor = $colorSuccess
+        }
+        elseif ($package.MappedCount -gt 0 -and -not $package.Installed) {
+            $row.DefaultCellStyle.ForeColor = $colorWarning
         }
         elseif ($package.State -eq '未下载') {
             $row.DefaultCellStyle.ForeColor = $colorMuted
@@ -803,11 +843,12 @@ function Show-MappingForPackage {
     $existing = @(Get-RoutedEntriesForLabel $Package.Key)
     [long]$existingBytes = 0
     foreach ($entry in $existing) {
-        $existingBytes += [long]$entry.Bytes
+        [long]$entryBytes = Get-EntryCurrentBytes $entry
+        $existingBytes += $entryBytes
         [void]$mappingGrid.Rows.Add(
-            '已映射',
+            '共享容器',
             [IO.Path]::GetFileName($entry.SourcePath),
-            (Format-Bytes ([long]$entry.Bytes)),
+            (Format-Bytes $entryBytes),
             $entry.SourcePath,
             $entry.TargetPath)
     }
@@ -844,8 +885,8 @@ function Show-MappingForPackage {
     $Package | Add-Member -MemberType NoteProperty -Name RouterMoveTargetBytes -Value ([long]($existingBytes + $requestedMoveBytes)) -Force
     $Package | Add-Member -MemberType NoteProperty -Name PlannedContainerBytes -Value $plannedContainerBytes -Force
     $Package | Add-Member -MemberType NoteProperty -Name DownloadSpacePlan -Value $downloadPlan -Force
-    $mappedText = if ($existingBytes -gt 0) { "，已映射 $(Format-Bytes $existingBytes)" } else { '' }
-    $mappingHeader.Text = "物理容器映射 · $($Package.Name) $($Package.SizeText)$mappedText"
+    $mappedText = if ($existingBytes -gt 0) { "，腾挪批次 $(Format-Bytes $existingBytes)" } else { '' }
+    $mappingHeader.Text = "共享容器腾挪 · $($Package.Name) $($Package.SizeText)$mappedText（标签不代表内容归属）"
     $migrateButton.Text = if ($Package.Installed) {
         '一键迁移并校验'
     }
@@ -863,8 +904,14 @@ function Show-MappingForPackage {
     $restoreMenuItem.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
     $acceptUpdatesMenuItem.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
     $reconcileMenuItem.Enabled = $existing.Count -gt 0 -and ($null -eq $script:BackendProcess)
-    $statusLabel.Text = if ($Package.Installed) {
-        '已生成等量完整容器映射'
+    $statusLabel.Text = if ($existing.Count -gt 0 -and -not $Package.Installed) {
+        "$($Package.Name) 未安装；点【释放 E】可清空映射"
+    }
+    elseif ($Package.Installed -and $existing.Count -gt 0) {
+        '逻辑包已安装；共享容器腾挪批次工作正常'
+    }
+    elseif ($Package.Installed) {
+        '逻辑包已安装；当前没有扩展盘腾挪批次'
     }
     elseif ($requestedMoveBytes -gt 0) {
         "空间缺口 $(Format-Bytes $requestedMoveBytes)；仅迁移覆盖缺口的完整容器"
@@ -969,6 +1016,39 @@ function Start-BackendOperation {
     $script:PendingPackage = $Package
     Set-UiBusy $true "$($Package.Name)：$($script:BackendStage) 进行中…"
     Append-Log "$($Package.Name)：启动 $($script:BackendStage)。" $colorPrimary
+}
+
+function Request-ReleasePackageMapping {
+    param([Parameter(Mandatory = $true)]$Package)
+
+    $entries = @(Get-RoutedEntriesForLabel $Package.Key)
+    if ($entries.Count -eq 0) {
+        [Windows.Forms.MessageBox]::Show('这个逻辑包标签下没有扩展盘映射。', '无需释放', 'OK', 'Information') | Out-Null
+        return
+    }
+    [long]$releaseBytes = Get-EntryCurrentBytesSum -Entries $entries
+    $gameDrive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($script:GameRoot))
+    [long]$requiredBytes = $releaseBytes + 256MB
+    if ($gameDrive.AvailableFreeSpace -lt $requiredBytes) {
+        $message = "D 盘当前可用 $(Format-Bytes ([long]$gameDrive.AvailableFreeSpace))，安全搬回需要至少 $(Format-Bytes $requiredBytes)。`r`n`r`n请先释放 D 盘空间，或继续保留当前映射。"
+        [Windows.Forms.MessageBox]::Show($message, '游戏盘空间不足', 'OK', 'Error') | Out-Null
+        return
+    }
+
+    $officialState = if ($Package.Installed) { '官方状态：已安装' } else { '官方状态：未安装' }
+    $message = "将释放「$($Package.Name)」标签下的扩展盘占用：`r`n`r`n" +
+        "• $($entries.Count) 个共享容器，当前实际大小 $(Format-Bytes $releaseBytes)`r`n" +
+        "• 逐文件复制回 D 盘并执行双端 SHA-256 校验`r`n" +
+        "• 把 D 盘符号链接替换为普通文件，再删除 E 盘副本`r`n`r`n" +
+        "$officialState。这个标签只记录当时为谁腾空间；容器可能混有核心资源和其他逻辑包，所以工具会完整搬回，绝不会按【$($Package.Name)】名义直接删除共享容器内容。`r`n`r`n" +
+        "完成后：E 盘约增加 $(Format-Bytes $releaseBytes)，D 盘约减少同等可用空间，总占用基本不变。`r`n`r`n请先完全退出游戏和官方启动器。继续吗？"
+    if ([Windows.Forms.MessageBox]::Show($message, '确认释放扩展盘', 'YesNo', 'Warning') -ne 'Yes') { return }
+    try {
+        Start-BackendOperation -Action 'ReleaseMapping' -Package $Package -Execute -Stage '释放扩展盘'
+    }
+    catch {
+        Append-Log $_.Exception.Message $colorDanger
+    }
 }
 
 function Save-OfficialDownloadBaseline {
@@ -1152,6 +1232,15 @@ $packageGrid.Add_SelectionChanged({
     }
 })
 
+$packageGrid.Add_CellContentClick({
+    if ($_.RowIndex -lt 0 -or $_.ColumnIndex -lt 0) { return }
+    if ($packageGrid.Columns[$_.ColumnIndex].Name -ne 'StorageAction') { return }
+    $package = $packageGrid.Rows[$_.RowIndex].Tag
+    if ($null -eq $package -or [int]$package.MappedCount -le 0) { return }
+    $script:SelectedPackage = $package
+    Request-ReleasePackageMapping $package
+})
+
 $refreshButton.Add_Click({ Refresh-AllState })
 $toolsButton.Add_Click({ $toolsMenu.Show($toolsButton, (New-Object Drawing.Point(0, $toolsButton.Height))) })
 $verifyMenuItem.Add_Click({
@@ -1172,16 +1261,13 @@ $acceptUpdatesMenuItem.Add_Click({
 $reconcileMenuItem.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
     $package = $script:SelectedPackage
-    $message = "请先完全退出游戏和官方启动器。`r`n`r`n工具将协调「$($package.Name)」的安全残留：清理断链和过期清单状态；只有 D/E 普通文件经完整 SHA-256 证明相同时，才删除 E 盘重复副本。孤儿目标、内容冲突和错误指向不会自动删除。继续吗？"
-    if ([Windows.Forms.MessageBox]::Show($message, '确认保守协调残留', 'YesNo', 'Warning') -ne 'Yes') { return }
-    try { Start-BackendOperation -Action 'Reconcile' -Package $package -Execute -Stage '保守协调残留' } catch { Append-Log $_.Exception.Message $colorDanger }
+    $message = "这是映射故障修复工具，不会清理状态正常的扩展盘占用。`r`n`r`n它只修正断链、过期清单状态，以及经完整 SHA-256 证明与 D 盘文件相同的重复副本。若只是想把健康映射从 E 盘清空，请取消并在左侧逻辑包行点击【释放 E】。`r`n`r`n请先完全退出游戏和官方启动器。继续检查并修复吗？"
+    if ([Windows.Forms.MessageBox]::Show($message, '确认修复映射状态', 'YesNo', 'Information') -ne 'Yes') { return }
+    try { Start-BackendOperation -Action 'Reconcile' -Package $package -Execute -Stage '修复映射状态' } catch { Append-Log $_.Exception.Message $colorDanger }
 })
 $restoreMenuItem.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
-    $package = $script:SelectedPackage
-    $message = "将把「$($package.Name)」的已映射容器恢复到游戏原目录，并删除对应符号链接。`r`n源卷必须有足够空间。继续吗？"
-    if ([Windows.Forms.MessageBox]::Show($message, '确认恢复', 'YesNo', 'Warning') -ne 'Yes') { return }
-    try { Start-BackendOperation -Action 'Restore' -Package $package -Execute -Stage '恢复' } catch { Append-Log $_.Exception.Message $colorDanger }
+    Request-ReleasePackageMapping $script:SelectedPackage
 })
 $auditButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
@@ -1190,10 +1276,10 @@ $auditButton.Add_Click({
 $reconcileButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
     $package = $script:SelectedPackage
-    $message = "请先完全退出游戏和官方启动器。`r`n`r`n工具将协调「$($package.Name)」的安全残留：清理断链和过期清单状态；只有 D/E 普通文件经完整 SHA-256 证明相同时，才删除 E 盘重复副本。孤儿目标、内容冲突和错误指向不会自动删除。继续吗？"
-    if ([Windows.Forms.MessageBox]::Show($message, '确认保守协调残留', 'YesNo', 'Warning') -ne 'Yes') { return }
+    $message = "这是映射故障修复工具，不会清理状态正常的扩展盘占用。它只修正断链、过期清单状态和经 SHA-256 证明相同的重复副本。继续吗？"
+    if ([Windows.Forms.MessageBox]::Show($message, '确认修复映射状态', 'YesNo', 'Information') -ne 'Yes') { return }
     try {
-        Start-BackendOperation -Action 'Reconcile' -Package $package -Execute -Stage '保守协调残留'
+        Start-BackendOperation -Action 'Reconcile' -Package $package -Execute -Stage '修复映射状态'
     }
     catch {
         Append-Log $_.Exception.Message $colorDanger
@@ -1239,7 +1325,7 @@ $storeBrowseButton.Add_Click({
             }
             else {
                 [long]$routedBytes = 0
-                foreach ($entry in $routedEntries) { $routedBytes += [long]$entry.Bytes }
+                foreach ($entry in $routedEntries) { $routedBytes += (Get-EntryCurrentBytes $entry) }
                 $message = "当前有 $($routedEntries.Count) 个映射容器，共 $(Format-Bytes $routedBytes)。`r`n`r`n工具将逐文件复制到新目录、校验 SHA-256、切换源链接，再删除旧实体；停止请求只会在安全事务边界生效。`r`n`r`n旧目录：$script:StoreRoot`r`n新目录：$newRoot`r`n`r`n继续吗？"
                 if ([Windows.Forms.MessageBox]::Show($message, '确认切换扩展存储目录', 'YesNo', 'Warning') -eq 'Yes') {
                     $package = if ($null -ne $script:SelectedPackage) { $script:SelectedPackage } else { $script:CurrentInventory[0] }
@@ -1297,10 +1383,7 @@ $verifyButton.Add_Click({
 
 $restoreButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
-    $package = $script:SelectedPackage
-    $message = "将把「$($package.Name)」的已映射容器恢复到游戏原目录，并删除对应符号链接。`r`n源卷必须有足够空间。继续吗？"
-    if ([Windows.Forms.MessageBox]::Show($message, '确认恢复', 'YesNo', 'Warning') -ne 'Yes') { return }
-    try { Start-BackendOperation -Action 'Restore' -Package $package -Execute -Stage '恢复' } catch { Append-Log $_.Exception.Message $colorDanger }
+    Request-ReleasePackageMapping $script:SelectedPackage
 })
 
 $launcherButton.Add_Click({
