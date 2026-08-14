@@ -17,6 +17,8 @@ param(
 
     [switch]$QuickVerify,
 
+    [switch]$AcceptOfficialUpdates,
+
     [string]$PlanLabel = '',
 
     [switch]$Interactive
@@ -26,7 +28,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:ToolName = 'YYSLS Storage Router'
-$script:ToolVersion = '0.1.0'
+$script:ToolVersion = '0.2.0'
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Section {
@@ -56,6 +58,22 @@ function Get-PropertySum {
         $sum += [long]$item.$PropertyName
     }
     return $sum
+}
+
+function Set-ObjectPropertyValue {
+    param(
+        [Parameter(Mandatory = $true)]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        $Value
+    )
+
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        $Object | Add-Member -MemberType NoteProperty -Name $Name -Value $Value
+    }
+    else {
+        $property.Value = $Value
+    }
 }
 
 function Get-NormalizedPath {
@@ -631,6 +649,15 @@ function Invoke-Verify {
     param([Parameter(Mandatory = $true)]$Paths)
 
     Assert-Environment $Paths -RequireStore
+    if ($AcceptOfficialUpdates -and $QuickVerify) {
+        throw '接受官方更新必须执行完整 SHA-256 校验，不能与 -QuickVerify 同时使用。'
+    }
+    if ($AcceptOfficialUpdates -and -not $Execute) {
+        throw '刷新官方更新基线会写入迁移清单，必须同时提供 -Execute。'
+    }
+    if ($AcceptOfficialUpdates) {
+        Assert-GameStopped $Paths.GameRoot
+    }
     $manifest = Read-Manifest $Paths
     $routed = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
     if ($routed.Count -eq 0) {
@@ -640,6 +667,7 @@ function Invoke-Verify {
 
     [long]$verifiedBytes = 0
     $errors = New-Object Collections.ArrayList
+    $acceptedUpdates = New-Object Collections.ArrayList
     foreach ($entry in $routed) {
         $sourcePath = Get-NormalizedPath $entry.SourcePath
         $targetPath = Get-NormalizedPath $entry.TargetPath
@@ -650,12 +678,33 @@ function Invoke-Verify {
             if ($resolvedTarget -ne $targetPath) { throw "链接目标不匹配：$sourcePath" }
             if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) { throw "目标文件不存在：$targetPath" }
             $targetFile = Get-Item -LiteralPath $targetPath
-            if ([long]$targetFile.Length -ne [long]$entry.Bytes) { throw "文件长度变化：$targetPath" }
-            if (-not $QuickVerify) {
-                $hash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($hash -ne ([string]$entry.Sha256).ToLowerInvariant()) { throw "SHA-256 不匹配：$sourcePath" }
+            [long]$currentBytes = [long]$targetFile.Length
+            if ((Get-ReadableFileLength $sourcePath) -ne $currentBytes) {
+                throw "通过链接读取到的长度与目标不一致：$sourcePath"
             }
-            $verifiedBytes += [long]$entry.Bytes
+            if ($QuickVerify) {
+                if ($currentBytes -ne [long]$entry.Bytes) {
+                    throw "文件长度已变化，需要完整校验：$targetPath"
+                }
+            }
+            else {
+                $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $targetHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($sourceHash -ne $targetHash) { throw "源路径与目标 SHA-256 不一致：$sourcePath" }
+                $baselineChanged = $currentBytes -ne [long]$entry.Bytes -or
+                    $targetHash -ne ([string]$entry.Sha256).ToLowerInvariant()
+                if ($baselineChanged) {
+                    if (-not $AcceptOfficialUpdates) {
+                        throw "文件已被官方更新或外部修改：$sourcePath。确认官方更新完成后，使用 -Execute -AcceptOfficialUpdates 刷新基线。"
+                    }
+                    [void]$acceptedUpdates.Add([pscustomobject]@{
+                        Entry       = $entry
+                        Bytes       = $currentBytes
+                        Sha256      = $targetHash
+                    })
+                }
+            }
+            $verifiedBytes += $currentBytes
             Write-Host "正常：$([IO.Path]::GetFileName($sourcePath))" -ForegroundColor Green
         }
         catch {
@@ -668,6 +717,31 @@ function Invoke-Verify {
     Write-Host "正常读取：$(Format-Bytes $verifiedBytes)"
     if ($errors.Count -gt 0) {
         throw "发现 $($errors.Count) 个异常。不要启动下载，请先恢复或排查。"
+    }
+    if ($acceptedUpdates.Count -gt 0) {
+        $acceptedAt = [DateTime]::UtcNow.ToString('o')
+        foreach ($update in $acceptedUpdates) {
+            $entry = $update.Entry
+            $historyProperty = $entry.PSObject.Properties['VersionHistory']
+            $history = if ($null -eq $historyProperty -or $null -eq $historyProperty.Value) {
+                @()
+            }
+            else {
+                @($historyProperty.Value)
+            }
+            $history += [pscustomobject]@{
+                Bytes         = [long]$entry.Bytes
+                Sha256        = [string]$entry.Sha256
+                SupersededUtc = $acceptedAt
+                Reason        = 'official-update-accepted'
+            }
+            Set-ObjectPropertyValue $entry 'VersionHistory' $history
+            $entry.Bytes = [long]$update.Bytes
+            $entry.Sha256 = [string]$update.Sha256
+            $entry.UpdatedUtc = $acceptedAt
+        }
+        Save-Manifest $manifest $Paths
+        Write-Host "已接受并记录 $($acceptedUpdates.Count) 个官方更新后的新基线。" -ForegroundColor Yellow
     }
     if ($QuickVerify) {
         Write-Host '完成快速结构校验；本次未重算 SHA-256。'

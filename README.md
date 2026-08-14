@@ -81,6 +81,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
 
 官方启动器若以普通文件写入方式更新已路由的 `.mpk`，写入会落到扩展卷。若启动器通过“新文件替换旧文件”的方式更新，原符号链接可能被替换为 D 盘普通文件。更新后运行 `Verify`：工具会报告链接是否仍存在。目标卷中的旧容器不会被自动删除，避免误删数据。
 
+官方更新可能合法改变已路由容器的长度和哈希。默认 `Verify` 会把这种变化标为需要确认，不会擅自覆盖旧基线。确认官方更新已完成、游戏与启动器均已退出后，可以显式接受新基线，同时保留旧版本审计记录：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Verify -Execute -AcceptOfficialUpdates `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+```
+
 “尚未下载的逻辑包直接写到扩展卷”目前仍处于受控兼容性实验，不会在稳定按钮中假装已经可用。官方补丁器决定每个资源条目写入哪个共享容器；只有实际下载证明它会持续跟随文件链接、且空间预检不会误判后，这项能力才会开放。现阶段的可靠路径是先迁移已存在的完整容器释放源卷空间，再由官方启动器补充下载。
 
 仓库内的只读 [`download-probe.ps1`](./download-probe.ps1) 可以保存下载前基线并比较下载结果，不会修改官方配置或资源。实验步骤和字段解释见 [`docs/DOWNLOAD-EXPERIMENT.md`](./docs/DOWNLOAD-EXPERIMENT.md)。

@@ -37,6 +37,26 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
     if ($LASTEXITCODE -ne 0) { throw '校验烟雾测试失败。' }
 
+    # Simulate a legitimate official patcher append through the routed source path.
+    $updateStream = [IO.File]::Open($fixture, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $updateBytes = [Text.Encoding]::UTF8.GetBytes('official update simulation')
+        $updateStream.Write($updateBytes, 0, $updateBytes.Length)
+        $updateStream.Flush()
+    }
+    finally {
+        $updateStream.Dispose()
+    }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot *> $null
+    if ($LASTEXITCODE -eq 0) { throw '旧基线没有识别出模拟官方更新。' }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -Execute -AcceptOfficialUpdates -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '接受官方更新后的新基线失败。' }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '新基线的重复校验失败。' }
+
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Restore -Execute -GameRoot $gameRoot -StoreRoot $storeRoot
     if ($LASTEXITCODE -ne 0) { throw '恢复烟雾测试失败。' }
 
