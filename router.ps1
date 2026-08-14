@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Restore')]
+    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Audit', 'Reconcile', 'Restore')]
     [string]$Action = 'Analyze',
 
     [string]$GameRoot = 'D:\yysls',
@@ -19,6 +19,8 @@ param(
 
     [switch]$AcceptOfficialUpdates,
 
+    [switch]$RepairMissingLinks,
+
     [string]$PlanLabel = '',
 
     [switch]$Interactive
@@ -28,7 +30,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:ToolName = 'YYSLS Storage Router'
-$script:ToolVersion = '0.2.0'
+$script:ToolVersion = '0.3.0'
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Section {
@@ -110,6 +112,31 @@ function Test-ReparsePoint {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     $attributes = [IO.File]::GetAttributes($Path)
     return (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Get-PathItemLexical {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $normalizedPath = Get-NormalizedPath $Path
+    $parent = Split-Path $normalizedPath -Parent
+    $leaf = Split-Path $normalizedPath -Leaf
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) { return $null }
+    return @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop |
+        Where-Object { $_.Name -ceq $leaf } |
+        Select-Object -First 1)[0]
+}
+
+function Get-LinkTargetFromItem {
+    param([Parameter(Mandatory = $true)]$Item)
+
+    $targetProperty = $Item.PSObject.Properties['Target']
+    if ($null -eq $targetProperty -or $null -eq $targetProperty.Value) { return $null }
+    $target = @($targetProperty.Value)[0]
+    if ([string]::IsNullOrWhiteSpace([string]$target)) { return $null }
+    if (-not [IO.Path]::IsPathRooted([string]$target)) {
+        $target = Join-Path $Item.DirectoryName ([string]$target)
+    }
+    return Get-NormalizedPath ([string]$target)
 }
 
 function Get-ReadableFileLength {
@@ -366,6 +393,14 @@ function Test-EntryPlanLabel {
     $property = $Entry.PSObject.Properties['PlanLabel']
     if ($null -eq $property -or $null -eq $property.Value) { return $false }
     return ([string]$property.Value).Equals($Label, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-EntryPlanLabel {
+    param([Parameter(Mandatory = $true)]$Entry)
+
+    $property = $Entry.PSObject.Properties['PlanLabel']
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    return [string]$property.Value
 }
 
 function Select-RoutedEntries {
@@ -751,6 +786,226 @@ function Invoke-Verify {
     }
 }
 
+function Get-EntryLifecycleState {
+    param([Parameter(Mandatory = $true)]$Entry)
+
+    $sourcePath = Get-NormalizedPath $Entry.SourcePath
+    $targetPath = Get-NormalizedPath $Entry.TargetPath
+    $sourceItem = Get-PathItemLexical $sourcePath
+    $sourcePresent = $null -ne $sourceItem
+    $targetPresent = Test-Path -LiteralPath $targetPath -PathType Leaf
+    $sourceIsReparse = $false
+    $linkTarget = $null
+    if ($sourcePresent) {
+        $sourceIsReparse = (($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+        if ($sourceIsReparse) { $linkTarget = Get-LinkTargetFromItem $sourceItem }
+    }
+
+    $state = 'BothMissing'
+    if (-not $sourcePresent -and $targetPresent) { $state = 'SourceMissingTargetPresent' }
+    elseif ($sourcePresent -and $sourceIsReparse) {
+        if ($linkTarget -ne $targetPath) { $state = 'MisdirectedLink' }
+        elseif ($targetPresent) { $state = 'Healthy' }
+        else { $state = 'BrokenLink' }
+    }
+    elseif ($sourcePresent -and -not $sourceIsReparse -and $targetPresent) {
+        $state = 'RegularSourceTargetPresent'
+    }
+    elseif ($sourcePresent -and -not $sourceIsReparse -and -not $targetPresent) {
+        $state = 'RegularSourceOnly'
+    }
+
+    [long]$sourceBytes = -1
+    [long]$targetBytes = -1
+    if ($sourcePresent -and -not $sourceIsReparse -and $sourceItem -is [IO.FileInfo]) {
+        $sourceBytes = [long]$sourceItem.Length
+    }
+    if ($targetPresent) { $targetBytes = [long](Get-Item -LiteralPath $targetPath -Force).Length }
+    return [pscustomobject]@{
+        Entry           = $Entry
+        Name            = [IO.Path]::GetFileName($sourcePath)
+        PlanLabel       = Get-EntryPlanLabel $Entry
+        State           = $state
+        SourcePath      = $sourcePath
+        TargetPath      = $targetPath
+        LinkTarget      = $linkTarget
+        SourceBytes     = $sourceBytes
+        TargetBytes     = $targetBytes
+        ManifestBytes   = [long]$Entry.Bytes
+    }
+}
+
+function Get-LifecycleStates {
+    param([Parameter(Mandatory = $true)]$Manifest)
+
+    $entries = @(Select-RoutedEntries -Manifest $Manifest -Label $PlanLabel)
+    $states = @()
+    foreach ($entry in $entries) { $states += Get-EntryLifecycleState $entry }
+    return @($states)
+}
+
+function Write-LifecycleTable {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][array]$States)
+
+    $states | Select-Object Name, PlanLabel, State,
+        @{N = 'TargetSize'; E = { if ($_.TargetBytes -ge 0) { Format-Bytes $_.TargetBytes } else { '—' } } },
+        @{N = 'Source'; E = { $_.SourcePath } },
+        @{N = 'Target'; E = { $_.TargetPath } } | Format-Table -AutoSize
+    $groups = @($states | Group-Object State | Sort-Object Name)
+    if ($groups.Count -gt 0) {
+        Write-Host (($groups | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join '；')
+    }
+}
+
+function Remove-EmptyPayloadDirectory {
+    param([Parameter(Mandatory = $true)]$Paths)
+
+    if (-not (Test-Path -LiteralPath $Paths.PayloadPath -PathType Container)) { return }
+    $firstChild = Get-ChildItem -LiteralPath $Paths.PayloadPath -Force | Select-Object -First 1
+    if ($null -eq $firstChild) {
+        Remove-Item -LiteralPath $Paths.PayloadPath
+        Write-Host '已移除空的扩展卷载荷目录；迁移清单仍保留用于审计。' -ForegroundColor Green
+    }
+}
+
+function Invoke-Audit {
+    param([Parameter(Mandatory = $true)]$Paths)
+
+    Assert-Environment $Paths -RequireStore
+    $manifest = Read-Manifest $Paths
+    $states = @(Get-LifecycleStates $manifest)
+    Write-Section '映射环境检查'
+    if ($states.Count -eq 0) {
+        Write-Host '当前筛选范围内没有 Routed 条目。'
+        return
+    }
+    Write-LifecycleTable $states
+    $healthyCount = @($states | Where-Object State -eq 'Healthy').Count
+    if ($healthyCount -eq $states.Count) {
+        Write-Host '映射环境完整，没有发现残留或断链。' -ForegroundColor Green
+    }
+    else {
+        Write-Warning '发现需要协调的映射状态。先保持游戏和启动器关闭，再运行 Reconcile 预演。'
+    }
+}
+
+function Invoke-Reconcile {
+    param([Parameter(Mandatory = $true)]$Paths)
+
+    Assert-Environment $Paths -RequireStore
+    if ($Execute) { Assert-GameStopped $Paths.GameRoot }
+    $manifest = Read-Manifest $Paths
+    $states = @(Get-LifecycleStates $manifest)
+    $plans = @()
+    foreach ($state in $states) {
+        $operation = 'None'
+        $detail = '映射完整'
+        switch ($state.State) {
+            'Healthy' { }
+            'BrokenLink' {
+                $operation = 'RemoveBrokenLink'
+                $detail = '目标已不存在；删除断链并把清单标为 Removed'
+            }
+            'BothMissing' {
+                $operation = 'MarkRemoved'
+                $detail = '两端均不存在；只清理清单状态'
+            }
+            'RegularSourceOnly' {
+                $operation = 'MarkRestored'
+                $detail = 'D 盘已有普通文件且 E 盘目标不存在；把清单标为 Restored'
+            }
+            'SourceMissingTargetPresent' {
+                if ($RepairMissingLinks) {
+                    $operation = 'RepairMissingLink'
+                    $detail = '显式恢复指向现有 E 盘目标的链接'
+                }
+                else {
+                    $operation = 'ManualOrphan'
+                    $detail = 'E 盘目标仍占空间；需选择恢复链接或在确认官方卸载后处理孤儿文件'
+                }
+            }
+            'RegularSourceTargetPresent' {
+                if ($state.SourceBytes -eq $state.TargetBytes) {
+                    $sourceHash = (Get-FileHash -LiteralPath $state.SourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $targetHash = (Get-FileHash -LiteralPath $state.TargetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($sourceHash -eq $targetHash) {
+                        $operation = 'RemoveDuplicateTarget'
+                        $detail = 'D/E 内容完全相同；保留 D 盘官方文件并删除 E 盘重复副本'
+                    }
+                    else {
+                        $operation = 'ManualConflict'
+                        $detail = 'D/E 长度相同但哈希不同；禁止自动删除'
+                    }
+                }
+                else {
+                    $operation = 'ManualConflict'
+                    $detail = 'D/E 文件内容不同；禁止自动删除'
+                }
+            }
+            'MisdirectedLink' {
+                $operation = 'ManualConflict'
+                $detail = '链接指向与清单不一致；禁止自动修改'
+            }
+        }
+        $plans += [pscustomobject]@{ State = $state; Operation = $operation; Detail = $detail }
+    }
+
+    Write-Section '映射环境协调计划'
+    $plans | Select-Object @{N = 'Name'; E = { $_.State.Name } },
+        @{N = 'State'; E = { $_.State.State } }, Operation, Detail | Format-Table -AutoSize
+    $actionable = @($plans | Where-Object { $_.Operation -notin @('None', 'ManualOrphan', 'ManualConflict') })
+    $manual = @($plans | Where-Object { $_.Operation -in @('ManualOrphan', 'ManualConflict') })
+    if (-not $Execute) {
+        Write-Host "当前为预演：可安全协调 $($actionable.Count) 项；需人工判断 $($manual.Count) 项。"
+        if (@($plans | Where-Object Operation -eq 'ManualOrphan').Count -gt 0) {
+            Write-Host '若要保留 E 盘内容并重建缺失链接，请加 -RepairMissingLinks；该操作通常需要管理员权限。' -ForegroundColor Yellow
+        }
+        return
+    }
+
+    $changed = $false
+    foreach ($plan in $actionable) {
+        $state = $plan.State
+        $entry = $state.Entry
+        switch ($plan.Operation) {
+            'RemoveBrokenLink' {
+                [IO.File]::Delete($state.SourcePath)
+                if ($null -ne (Get-PathItemLexical $state.SourcePath)) { throw "无法删除断链：$($state.SourcePath)" }
+                $entry.Status = 'Removed'
+            }
+            'MarkRemoved' {
+                $entry.Status = 'Removed'
+            }
+            'MarkRestored' {
+                $entry.Status = 'Restored'
+            }
+            'RepairMissingLink' {
+                if ($null -ne (Get-PathItemLexical $state.SourcePath)) { throw "源路径已经出现，停止重建：$($state.SourcePath)" }
+                if (-not (Test-Path -LiteralPath $state.TargetPath -PathType Leaf)) { throw "目标已不存在：$($state.TargetPath)" }
+                New-FileSymbolicLink -LinkPath $state.SourcePath -TargetPath $state.TargetPath
+                if ((Get-LinkTargetPath $state.SourcePath) -ne $state.TargetPath) { throw "重建链接验证失败：$($state.SourcePath)" }
+            }
+            'RemoveDuplicateTarget' {
+                Remove-Item -LiteralPath $state.TargetPath -Force
+                $entry.Status = 'Restored'
+            }
+        }
+        $entry.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+        $changed = $true
+        Write-Host "已协调：$($state.Name) / $($plan.Operation)" -ForegroundColor Green
+    }
+    if ($changed) {
+        Save-Manifest $manifest $Paths
+        Remove-EmptyPayloadDirectory $Paths
+    }
+    if ($manual.Count -gt 0) {
+        Write-Warning "仍有 $($manual.Count) 项需要人工判断；为保护数据，工具没有删除对应 E 盘文件。"
+    }
+    else {
+        Write-Host '映射环境协调完成，没有未决残留。' -ForegroundColor Green
+    }
+}
+
 function Invoke-RestoreEntry {
     param(
         [Parameter(Mandatory = $true)]$Entry,
@@ -824,6 +1079,7 @@ function Invoke-Restore {
     foreach ($entry in $routed) {
         Invoke-RestoreEntry -Entry $entry -Manifest $manifest -Paths $Paths
     }
+    Remove-EmptyPayloadDirectory $Paths
     Write-Host '恢复完成。原路径已经变回普通文件。' -ForegroundColor Green
 }
 
@@ -842,6 +1098,9 @@ function Invoke-InteractiveMenu {
     Write-Host '4. 完整校验'
     Write-Host '5. 预演全部恢复'
     Write-Host '6. 执行全部恢复'
+    Write-Host '7. 检查映射环境（只读）'
+    Write-Host '8. 预演残留协调'
+    Write-Host '9. 执行安全残留协调'
     $choice = Read-Host '请选择'
 
     switch ($choice) {
@@ -863,6 +1122,14 @@ function Invoke-InteractiveMenu {
             $script:Action = 'Restore'
             $script:Execute = $true
         }
+        '7' { $script:Action = 'Audit' }
+        '8' { $script:Action = 'Reconcile' }
+        '9' {
+            $ack = Read-Host '输入“协调”后执行'
+            if ($ack -ne '协调') { throw '未确认，操作取消。' }
+            $script:Action = 'Reconcile'
+            $script:Execute = $true
+        }
         default { throw '无效选择。' }
     }
 }
@@ -876,6 +1143,8 @@ try {
         'Analyze' { Show-Analysis $paths }
         'Migrate' { Invoke-Migrate $paths }
         'Verify'  { Invoke-Verify $paths }
+        'Audit'   { Invoke-Audit $paths }
+        'Reconcile' { Invoke-Reconcile $paths }
         'Restore' { Invoke-Restore $paths }
     }
 }

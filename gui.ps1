@@ -11,7 +11,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:AppTitle = '燕云资源分盘助手'
-$script:AppVersion = '0.2.0-dev'
+$script:AppVersion = '0.3.0-dev'
 $script:ProjectRoot = Split-Path $MyInvocation.MyCommand.Path -Parent
 $script:RouterPath = Join-Path $script:ProjectRoot 'router.ps1'
 
@@ -427,6 +427,13 @@ $spaceLabel.ForeColor = $colorMuted
 $spaceLabel.Location = New-Object Drawing.Point(22, 88)
 $configPanel.Controls.Add($spaceLabel)
 
+$auditButton = New-Object Windows.Forms.Button
+$auditButton.Text = '映射环境检查'
+$auditButton.Size = New-Object Drawing.Size(132, 28)
+$auditButton.Anchor = 'Top,Right'
+$auditButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 154), 82)
+$configPanel.Controls.Add($auditButton)
+
 $warningPanel = New-Object Windows.Forms.Panel
 $warningPanel.Dock = 'Top'
 $warningPanel.Height = 45
@@ -629,7 +636,7 @@ function Append-Log {
 
 function Set-UiBusy {
     param([bool]$Busy, [string]$Message = '')
-    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
+    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $auditButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
         $control.Enabled = -not $Busy
     }
     $progressBar.Style = if ($Busy) { 'Marquee' } else { 'Blocks' }
@@ -767,10 +774,11 @@ function Build-BackendArguments {
         '-GameRoot',
         (Quote-ProcessArgument $script:GameRoot),
         '-StoreRoot',
-        (Quote-ProcessArgument $script:StoreRoot),
-        '-PlanLabel',
-        (Quote-ProcessArgument $Package.Key)
+        (Quote-ProcessArgument $script:StoreRoot)
     )
+    if ($Action -ne 'Audit') {
+        $arguments += @('-PlanLabel', (Quote-ProcessArgument $Package.Key))
+    }
     if ($Action -eq 'Migrate') {
         $arguments += @('-MoveBytes', [string]$Package.SizeBytes)
     }
@@ -880,6 +888,10 @@ $packageGrid.Add_SelectionChanged({
 })
 
 $refreshButton.Add_Click({ Refresh-AllState })
+$auditButton.Add_Click({
+    if ($null -eq $script:SelectedPackage) { return }
+    try { Start-BackendOperation -Action 'Audit' -Package $script:SelectedPackage -Stage '映射环境检查' } catch { Append-Log $_.Exception.Message $colorDanger }
+})
 $previewButton.Add_Click({
     if ($null -ne $script:SelectedPackage) {
         try { Show-MappingForPackage $script:SelectedPackage; Append-Log "$($script:SelectedPackage.Name)：映射预览已更新。" } catch { Append-Log $_.Exception.Message $colorDanger }
