@@ -1,0 +1,52 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$SourceVolumeRoot,
+    [Parameter(Mandatory = $true)][string]$TargetVolumeRoot
+)
+
+$ErrorActionPreference = 'Stop'
+$testId = [guid]::NewGuid().ToString('N')
+$sourceRoot = Join-Path $SourceVolumeRoot "yysls-router-smoke-$testId"
+$targetRoot = Join-Path $TargetVolumeRoot "yysls-router-smoke-$testId"
+$gameRoot = Join-Path $sourceRoot 'game'
+$patchRoot = Join-Path (Join-Path (Join-Path $gameRoot 'yysls_medium') 'LocalData') 'Patch'
+$storeRoot = Join-Path $targetRoot 'store'
+$router = Join-Path (Split-Path $PSScriptRoot -Parent) 'router.ps1'
+
+try {
+    New-Item -ItemType Directory -Path $patchRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $storeRoot -Force | Out-Null
+
+    # Runtime fixtures deliberately exceed the candidate threshold.
+    $fixture = Join-Path $patchRoot 'Patch1.mpk'
+    $stream = [IO.File]::Open($fixture, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $stream.SetLength(65MB)
+        $stream.Position = 0
+        $bytes = [Text.Encoding]::UTF8.GetBytes('YYSLS-Storage-Router smoke test')
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+    }
+    finally {
+        $stream.Dispose()
+    }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Migrate -MoveBytes 1 -Execute -AcceptCompatibilityRisk -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '迁移烟雾测试失败。' }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '校验烟雾测试失败。' }
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Restore -Execute -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '恢复烟雾测试失败。' }
+
+    $attributes = [IO.File]::GetAttributes($fixture)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw '恢复后测试文件仍是重解析点。'
+    }
+    Write-Host '跨卷迁移、校验、恢复烟雾测试通过。' -ForegroundColor Green
+}
+finally {
+    if (Test-Path -LiteralPath $sourceRoot) { Remove-Item -LiteralPath $sourceRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $targetRoot) { Remove-Item -LiteralPath $targetRoot -Recurse -Force }
+}

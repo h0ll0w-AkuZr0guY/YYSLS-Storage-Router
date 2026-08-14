@@ -1,0 +1,54 @@
+name: Compatibility report
+description: Report launcher or game behavior after a routed-storage test
+title: "[Compatibility]: "
+labels:
+  - compatibility
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include account names, UDIDs, full logs, screenshots with personal information, or game files.
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2, build number
+    validations:
+      required: true
+  - type: input
+    id: launcher
+    attributes:
+      label: Official launcher version
+    validations:
+      required: true
+  - type: input
+    id: router
+    attributes:
+      label: Router version
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: operation
+    attributes:
+      label: Operation and scale
+      description: Number of routed files, total GiB, and source/target filesystem types. Do not paste full paths.
+    validations:
+      required: true
+  - type: dropdown
+    id: verify
+    attributes:
+      label: Router Verify result
+      options:
+        - Full SHA-256 verification passed
+        - Quick verification passed
+        - Verification failed
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Launcher verification and in-game result
+      description: Describe what worked, the exact visible error, and whether Restore succeeded.
+    validations:
+      required: true

@@ -1,0 +1,92 @@
+# YYSLS Storage Router
+
+一个面向 Windows 10/11 的《燕云十六声》跨 NTFS 分区存储工具。它把若干完整的官方 `.mpk` 容器复制到另一块 NTFS 卷，完成 SHA-256 校验后，在原路径创建文件符号链接。启动器和游戏仍访问原来的文件名，实际字节由扩展卷承载。
+
+## 它解决什么问题
+
+官方 PC 启动器支持分包下载，但当前仍要求一个安装目录。两个分区的剩余空间合计足够、任一分区单独不足时，本工具可以迁出一部分已完成资源，给原安装分区腾出空间。
+
+逻辑资源包与磁盘文件并非一一对应。例如“青州 3.5G”会与其他资源混合写入多个 `Patch*.mpk` 容器。本工具只迁移完整容器，不解包、不修改容器、不篡改官方清单，也不会宣称迁出的某个容器只属于某张地图。
+
+## 风险边界
+
+- 工具只使用 Windows NTFS 文件符号链接，不注入进程、不读取内存、不改网络流量、不改游戏内容。
+- 微软文档说明，普通文件打开操作会跟随符号链接访问目标；删除链接只删除链接本身。部分应用可显式选择把重解析点当作链接对象处理，因此无法仅凭 Windows 机制保证所有未来启动器版本兼容。
+- 《燕云十六声》官方公平运营公告打击破坏公平性的第三方辅助软件，但官方公开文档没有对游戏资源符号链接作出书面许可。任何第三方都无法替官方承诺“绝不会封号”。保守用户应先向官方客服取得书面确认。
+- 建议第一次只迁移约 3.5–4 GiB，执行启动器资源校验并进入对应场景测试。遇到异常先退出启动器，再运行恢复。
+
+## 安全设计
+
+- 默认只分析或预演，真实迁移必须同时提供 `-Execute -AcceptCompatibilityRisk`。
+- 拒绝在游戏或启动器仍运行时操作。
+- 只选择根资源目录中大于 64 MiB、名称符合 `Patch数字.mpk` 的普通文件。
+- 每个文件先复制到目标卷，再对源和目标计算 SHA-256。
+- 原文件临时改名后创建链接；链接创建失败时自动把原文件改回。
+- 每个步骤写入独立安装清单，支持完整校验和恢复。
+- 不修改 `Patch.mpkdb`、分包清单、启动器、DLL、EXE、反作弊文件或锁文件。
+
+## 快速开始
+
+先正常退出游戏和官方启动器。双击 `Start.cmd` 可以执行分析、迁移预演与校验。真实迁移建议右键或双击 `Start-Admin.cmd`，在 UAC 窗口确认后选择“执行迁移 4 GiB”。
+
+命令行方式更适合审计：
+
+```powershell
+# 1. 只读分析
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Analyze `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+
+# 2. 预演迁移 3.5 GiB，不改文件
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Migrate -MoveGiB 3.5 `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+
+# 3. 执行迁移
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Migrate -MoveGiB 3.5 -Execute -AcceptCompatibilityRisk `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+
+# 4. 完整 SHA-256 校验
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Verify `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+
+# 5. 恢复预演与执行
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Restore `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+
+powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
+  -Action Restore -Execute `
+  -GameRoot 'D:\yysls' `
+  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+```
+
+创建文件符号链接通常需要管理员权限；Windows 开发者模式开启时可以非管理员创建。权限不足时工具会在删除任何原文件前自动复原并停止。
+
+## 更新后的行为
+
+官方启动器若以普通文件写入方式更新已路由的 `.mpk`，写入会落到扩展卷。若启动器通过“新文件替换旧文件”的方式更新，原符号链接可能被替换为 D 盘普通文件。更新后运行 `Verify`：工具会报告链接是否仍存在。目标卷中的旧容器不会被自动删除，避免误删数据。
+
+## 项目状态
+
+当前版本是面向真实安装结构验证的早期版本。首次迁移后请在 Issue 中附上以下非隐私信息：Windows 版本、官方启动器版本、迁移文件数、`Verify` 结果、启动器资源校验结果。不要上传账号、UDID、完整启动器日志或游戏目录截图中的个人信息。
+
+## 依据与延伸阅读
+
+- [微软：mklink 命令](https://learn.microsoft.com/windows-server/administration/windows-commands/mklink)
+- [微软：创建符号链接](https://learn.microsoft.com/windows/win32/fileio/creating-symbolic-links)
+- [微软：符号链接对文件系统函数的影响](https://learn.microsoft.com/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions)
+- [《燕云十六声》PC 安装指引与配置说明](https://www.yysls.cn/news/update/20241225/40412_1200141.html)
+- [《燕云十六声》公平运营公告](https://www.yysls.cn/news/update/20241225/40412_1157210.html)
+- [官方关于 PC 分包下载功能的说明](https://www.yysls.cn/news/official/20260612/37780_1304101.html)
+
+## 许可
+
+MIT。项目与网易或《燕云十六声》官方无隶属或背书关系。
