@@ -1,11 +1,13 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Audit', 'Reconcile', 'Restore')]
+    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Audit', 'Reconcile', 'Restore', 'RelocateStore')]
     [string]$Action = 'Analyze',
 
     [string]$GameRoot = 'D:\yysls',
 
     [string]$StoreRoot = 'E:\yysls_extend\YYSLS-Storage-Router-data',
+
+    [string]$NewStoreRoot = '',
 
     [double]$MoveGiB = 0,
 
@@ -23,6 +25,8 @@ param(
 
     [string]$PlanLabel = '',
 
+    [string]$CancelFile = '',
+
     [switch]$Interactive
 )
 
@@ -30,7 +34,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:ToolName = 'YYSLS Storage Router'
-$script:ToolVersion = '0.3.0'
+$script:ToolVersion = '0.4.0'
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Section {
@@ -60,6 +64,75 @@ function Get-PropertySum {
         $sum += [long]$item.$PropertyName
     }
     return $sum
+}
+
+function Assert-NotCancelled {
+    if (-not [string]::IsNullOrWhiteSpace($CancelFile) -and
+        (Test-Path -LiteralPath $CancelFile -PathType Leaf)) {
+        throw (New-Object OperationCanceledException('用户请求停止；操作已停在安全检查点。'))
+    }
+}
+
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    Assert-NotCancelled
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $buffer = New-Object byte[] (4MB)
+    try {
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            Assert-NotCancelled
+            [void]$sha.TransformBlock($buffer, 0, $read, $buffer, 0)
+        }
+        [void]$sha.TransformFinalBlock($buffer, 0, 0)
+        Assert-NotCancelled
+        return (-join ($sha.Hash | ForEach-Object { $_.ToString('x2') }))
+    }
+    finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Copy-FileCancellable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    Assert-NotCancelled
+    $sourceStream = [IO.File]::Open(
+        $Source,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try {
+        $destinationStream = [IO.File]::Open(
+            $Destination,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None)
+        try {
+            $buffer = New-Object byte[] (4MB)
+            while (($read = $sourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                Assert-NotCancelled
+                $destinationStream.Write($buffer, 0, $read)
+            }
+            $destinationStream.Flush()
+            Assert-NotCancelled
+        }
+        finally {
+            $destinationStream.Dispose()
+        }
+    }
+    finally {
+        $sourceStream.Dispose()
+    }
 }
 
 function Set-ObjectPropertyValue {
@@ -545,11 +618,11 @@ function Invoke-MigrateFile {
         }
 
         Write-Host "复制并校验 $($File.Name) ($(Format-Bytes $File.Length)) ..." -ForegroundColor Yellow
-        Copy-Item -LiteralPath $sourcePath -Destination $partialPath
+        Copy-FileCancellable -Source $sourcePath -Destination $partialPath
         [IO.File]::SetLastWriteTimeUtc($partialPath, $File.LastWriteTimeUtc)
 
-        $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $targetHash = (Get-FileHash -LiteralPath $partialPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sourceHash = Get-FileSha256 $sourcePath
+        $targetHash = Get-FileSha256 $partialPath
         if ($sourceHash -ne $targetHash) {
             throw "复制后 SHA-256 不一致：$($File.Name)"
         }
@@ -563,6 +636,7 @@ function Invoke-MigrateFile {
         $entry.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
         Save-Manifest $Manifest $Paths
 
+        Assert-NotCancelled
         Move-Item -LiteralPath $sourcePath -Destination $backupPath
         try {
             New-FileSymbolicLink -LinkPath $sourcePath -TargetPath $targetPath
@@ -672,6 +746,7 @@ function Invoke-Migrate {
     }
 
     foreach ($file in $selected) {
+        Assert-NotCancelled
         Invoke-MigrateFile -File $file -Manifest $manifest -Paths $Paths -Label $PlanLabel
     }
 
@@ -704,6 +779,7 @@ function Invoke-Verify {
     $errors = New-Object Collections.ArrayList
     $acceptedUpdates = New-Object Collections.ArrayList
     foreach ($entry in $routed) {
+        Assert-NotCancelled
         $sourcePath = Get-NormalizedPath $entry.SourcePath
         $targetPath = Get-NormalizedPath $entry.TargetPath
         try {
@@ -723,8 +799,8 @@ function Invoke-Verify {
                 }
             }
             else {
-                $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                $targetHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $sourceHash = Get-FileSha256 $sourcePath
+                $targetHash = Get-FileSha256 $targetPath
                 if ($sourceHash -ne $targetHash) { throw "源路径与目标 SHA-256 不一致：$sourcePath" }
                 $baselineChanged = $currentBytes -ne [long]$entry.Bytes -or
                     $targetHash -ne ([string]$entry.Sha256).ToLowerInvariant()
@@ -743,6 +819,7 @@ function Invoke-Verify {
             Write-Host "正常：$([IO.Path]::GetFileName($sourcePath))" -ForegroundColor Green
         }
         catch {
+            if ($_.Exception -is [OperationCanceledException]) { throw }
             [void]$errors.Add($_.Exception.Message)
             Write-Host "异常：$($_.Exception.Message)" -ForegroundColor Red
         }
@@ -840,7 +917,10 @@ function Get-LifecycleStates {
 
     $entries = @(Select-RoutedEntries -Manifest $Manifest -Label $PlanLabel)
     $states = @()
-    foreach ($entry in $entries) { $states += Get-EntryLifecycleState $entry }
+    foreach ($entry in $entries) {
+        Assert-NotCancelled
+        $states += Get-EntryLifecycleState $entry
+    }
     return @($states)
 }
 
@@ -898,6 +978,7 @@ function Invoke-Reconcile {
     $states = @(Get-LifecycleStates $manifest)
     $plans = @()
     foreach ($state in $states) {
+        Assert-NotCancelled
         $operation = 'None'
         $detail = '映射完整'
         switch ($state.State) {
@@ -926,8 +1007,8 @@ function Invoke-Reconcile {
             }
             'RegularSourceTargetPresent' {
                 if ($state.SourceBytes -eq $state.TargetBytes) {
-                    $sourceHash = (Get-FileHash -LiteralPath $state.SourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                    $targetHash = (Get-FileHash -LiteralPath $state.TargetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $sourceHash = Get-FileSha256 $state.SourcePath
+                    $targetHash = Get-FileSha256 $state.TargetPath
                     if ($sourceHash -eq $targetHash) {
                         $operation = 'RemoveDuplicateTarget'
                         $detail = 'D/E 内容完全相同；保留 D 盘官方文件并删除 E 盘重复副本'
@@ -965,6 +1046,7 @@ function Invoke-Reconcile {
 
     $changed = $false
     foreach ($plan in $actionable) {
+        Assert-NotCancelled
         $state = $plan.State
         $entry = $state.Entry
         switch ($plan.Operation) {
@@ -1025,12 +1107,20 @@ function Invoke-RestoreEntry {
     }
 
     Write-Host "恢复 $([IO.Path]::GetFileName($sourcePath)) ..." -ForegroundColor Yellow
-    Copy-Item -LiteralPath $targetPath -Destination $restoreTemp
-    $restoredHash = (Get-FileHash -LiteralPath $restoreTemp -Algorithm SHA256).Hash.ToLowerInvariant()
-    $targetHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($restoredHash -ne $targetHash) {
-        Remove-Item -LiteralPath $restoreTemp -Force
-        throw "恢复副本校验失败：$sourcePath"
+    try {
+        Copy-FileCancellable -Source $targetPath -Destination $restoreTemp
+        $restoredHash = Get-FileSha256 $restoreTemp
+        $targetHash = Get-FileSha256 $targetPath
+        if ($restoredHash -ne $targetHash) {
+            throw "恢复副本校验失败：$sourcePath"
+        }
+        Assert-NotCancelled
+    }
+    catch {
+        if (Test-Path -LiteralPath $restoreTemp -PathType Leaf) {
+            Remove-Item -LiteralPath $restoreTemp -Force
+        }
+        throw
     }
 
     [IO.File]::Delete($sourcePath)
@@ -1077,10 +1167,230 @@ function Invoke-Restore {
     }
 
     foreach ($entry in $routed) {
+        Assert-NotCancelled
         Invoke-RestoreEntry -Entry $entry -Manifest $manifest -Paths $Paths
     }
     Remove-EmptyPayloadDirectory $Paths
     Write-Host '恢复完成。原路径已经变回普通文件。' -ForegroundColor Green
+}
+
+function Invoke-RelocateStoreEntry {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [Parameter(Mandatory = $true)]$Manifest,
+        [Parameter(Mandatory = $true)]$OldPaths,
+        [Parameter(Mandatory = $true)]$DestinationPaths
+    )
+
+    $sourcePath = Get-NormalizedPath $Entry.SourcePath
+    $oldTargetPath = Get-NormalizedPath $Entry.TargetPath
+    $newTargetPath = Join-Path $DestinationPaths.PayloadPath ([IO.Path]::GetFileName($sourcePath))
+    $newTargetPath = Get-NormalizedPath $newTargetPath
+    if ($oldTargetPath -eq $newTargetPath) { return }
+
+    $state = Get-EntryLifecycleState $Entry
+    if ($state.State -ne 'Healthy') {
+        throw "切换目录前映射必须健康：$($state.Name) 当前为 $($state.State)"
+    }
+
+    $partialPath = $newTargetPath + '.partial'
+    $temporaryLink = $sourcePath + '.yyslsrouter-relocate-' + [guid]::NewGuid().ToString('N')
+    $linkSwitched = $false
+    if ((Test-Path -LiteralPath $newTargetPath) -or (Test-Path -LiteralPath $partialPath)) {
+        throw "新目录中已存在同名文件，拒绝覆盖：$newTargetPath"
+    }
+
+    Write-Host "切换 $([IO.Path]::GetFileName($sourcePath)) ..." -ForegroundColor Yellow
+    try {
+        Set-ObjectPropertyValue $Entry 'PendingRelocation' ([pscustomobject][ordered]@{
+            PreviousTargetPath = $oldTargetPath
+            NewTargetPath      = $newTargetPath
+            Stage              = 'Copying'
+            StartedUtc         = [DateTime]::UtcNow.ToString('o')
+        })
+        Save-Manifest $Manifest $OldPaths
+
+        Copy-FileCancellable -Source $oldTargetPath -Destination $partialPath
+        $oldHash = Get-FileSha256 $oldTargetPath
+        $newHash = Get-FileSha256 $partialPath
+        if ($oldHash -ne $newHash) { throw "切换目录副本校验失败：$sourcePath" }
+        Move-Item -LiteralPath $partialPath -Destination $newTargetPath
+        $Entry.PendingRelocation.Stage = 'Copied'
+        Save-Manifest $Manifest $OldPaths
+
+        New-FileSymbolicLink -LinkPath $temporaryLink -TargetPath $newTargetPath
+        if ((Get-LinkTargetPath $temporaryLink) -ne $newTargetPath) {
+            throw "新目标临时链接验证失败：$sourcePath"
+        }
+        Assert-NotCancelled
+
+        [IO.File]::Delete($sourcePath)
+        try {
+            Move-Item -LiteralPath $temporaryLink -Destination $sourcePath
+            if ((Get-LinkTargetPath $sourcePath) -ne $newTargetPath) {
+                throw "新目标链接验证失败：$sourcePath"
+            }
+            $linkSwitched = $true
+            $Entry.PendingRelocation.Stage = 'Linked'
+            Save-Manifest $Manifest $OldPaths
+        }
+        catch {
+            if ($null -ne (Get-PathItemLexical $sourcePath)) { [IO.File]::Delete($sourcePath) }
+            New-FileSymbolicLink -LinkPath $sourcePath -TargetPath $oldTargetPath
+            $linkSwitched = $false
+            throw
+        }
+
+        try {
+            Remove-Item -LiteralPath $oldTargetPath -Force
+        }
+        catch {
+            [IO.File]::Delete($sourcePath)
+            New-FileSymbolicLink -LinkPath $sourcePath -TargetPath $oldTargetPath
+            Remove-Item -LiteralPath $newTargetPath -Force -ErrorAction SilentlyContinue
+            $linkSwitched = $false
+            throw
+        }
+
+        $historyProperty = $Entry.PSObject.Properties['RelocationHistory']
+        $history = if ($null -eq $historyProperty -or $null -eq $historyProperty.Value) { @() } else { @($historyProperty.Value) }
+        $history += [pscustomobject][ordered]@{
+            PreviousTargetPath = $oldTargetPath
+            NewTargetPath      = $newTargetPath
+            MovedUtc           = [DateTime]::UtcNow.ToString('o')
+        }
+        Set-ObjectPropertyValue $Entry 'RelocationHistory' $history
+        $Entry.TargetPath = $newTargetPath
+        $Entry.Bytes = [long](Get-Item -LiteralPath $newTargetPath).Length
+        $Entry.Sha256 = $newHash
+        $Entry.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+        $Entry.PSObject.Properties.Remove('PendingRelocation')
+        Save-Manifest $Manifest $OldPaths
+        Write-Host "已切换：$([IO.Path]::GetFileName($sourcePath))" -ForegroundColor Green
+    }
+    catch {
+        if (Test-Path -LiteralPath $partialPath -PathType Leaf) { Remove-Item -LiteralPath $partialPath -Force }
+        if ($null -ne (Get-PathItemLexical $temporaryLink)) { [IO.File]::Delete($temporaryLink) }
+        if ((Test-Path -LiteralPath $newTargetPath -PathType Leaf) -and -not $linkSwitched) {
+            Remove-Item -LiteralPath $newTargetPath -Force
+        }
+        if ($null -ne $Entry.PSObject.Properties['PendingRelocation'] -and -not $linkSwitched) {
+            $Entry.PSObject.Properties.Remove('PendingRelocation')
+            Save-Manifest $Manifest $OldPaths
+        }
+        elseif ($linkSwitched) {
+            Write-Warning '目录切换已越过链接交换点，保留 PendingRelocation 日志以便恢复；请勿手工删除两侧文件。'
+        }
+        throw
+    }
+}
+
+function Invoke-RelocateStore {
+    param([Parameter(Mandatory = $true)]$OldPaths)
+
+    Assert-Environment $OldPaths -RequireStore
+    Assert-GameStopped $OldPaths.GameRoot
+    if ([string]::IsNullOrWhiteSpace($NewStoreRoot)) { throw '切换扩展存储目录必须提供 -NewStoreRoot。' }
+    $destinationPaths = Get-Paths -GameRootPath $OldPaths.GameRoot -StoreRootPath $NewStoreRoot
+    Assert-Environment $destinationPaths
+    if ($destinationPaths.StoreRoot -eq $OldPaths.StoreRoot) {
+        Write-Host '新旧扩展存储目录相同，无需切换。' -ForegroundColor Green
+        return
+    }
+    if ((Test-PathInside $destinationPaths.StoreRoot $OldPaths.StoreRoot) -or
+        (Test-PathInside $OldPaths.StoreRoot $destinationPaths.StoreRoot)) {
+        throw '新旧扩展存储目录不能互相包含。'
+    }
+
+    $manifest = Read-Manifest $OldPaths
+    $routed = @(Get-RoutedEntries $manifest)
+    if ($routed.Count -eq 0) { throw '当前清单没有可切换的 Routed 映射。' }
+    foreach ($entry in $routed) {
+        Assert-NotCancelled
+        $state = Get-EntryLifecycleState $entry
+        if ($state.State -ne 'Healthy') {
+            throw "切换目录前请先修复映射：$($state.Name) 当前为 $($state.State)"
+        }
+    }
+
+    if (Test-Path -LiteralPath $destinationPaths.ManifestPath -PathType Leaf) {
+        $destinationManifest = Read-Manifest $destinationPaths
+        $oldSources = @($routed | ForEach-Object { (Get-NormalizedPath $_.SourcePath).ToLowerInvariant() } | Sort-Object)
+        $destinationSources = @(Get-RoutedEntries $destinationManifest | ForEach-Object { (Get-NormalizedPath $_.SourcePath).ToLowerInvariant() } | Sort-Object)
+        if (($oldSources -join '|') -ne ($destinationSources -join '|')) {
+            throw "新目录已经存在内容不同的迁移清单，拒绝自动合并：$($destinationPaths.ManifestPath)"
+        }
+    }
+
+    $trackedDestinationTargets = @{}
+    foreach ($entry in $routed) {
+        $desiredTarget = Get-NormalizedPath (Join-Path $destinationPaths.PayloadPath ([IO.Path]::GetFileName($entry.SourcePath)))
+        if ((Get-NormalizedPath $entry.TargetPath) -eq $desiredTarget) {
+            $trackedDestinationTargets[$desiredTarget.ToLowerInvariant()] = $true
+        }
+    }
+    if (Test-Path -LiteralPath $destinationPaths.PayloadPath -PathType Container) {
+        foreach ($existingPayload in (Get-ChildItem -LiteralPath $destinationPaths.PayloadPath -Force)) {
+            $existingPath = Get-NormalizedPath $existingPayload.FullName
+            if ($existingPayload -isnot [IO.FileInfo] -or
+                -not $trackedDestinationTargets.ContainsKey($existingPath.ToLowerInvariant())) {
+                throw "新载荷目录含有未被当前清单追踪的内容，拒绝覆盖：$existingPath"
+            }
+        }
+    }
+
+    [long]$totalBytes = Get-PropertySum -Items $routed -PropertyName 'Bytes'
+    $remainingEntries = @($routed | Where-Object {
+        $desiredTarget = Get-NormalizedPath (Join-Path $destinationPaths.PayloadPath ([IO.Path]::GetFileName($_.SourcePath)))
+        (Get-NormalizedPath $_.TargetPath) -ne $desiredTarget
+    })
+    [long]$remainingBytes = Get-PropertySum -Items $remainingEntries -PropertyName 'Bytes'
+    [long]$largestBytes = if ($remainingEntries.Count -gt 0) {
+        [long](($remainingEntries | Sort-Object Bytes -Descending | Select-Object -First 1).Bytes)
+    }
+    else { 0 }
+    $oldDrive = Get-DriveInfoForPath $OldPaths.StoreRoot
+    $newDrive = Get-DriveInfoForPath $destinationPaths.StoreRoot
+    [long]$copySpace = if ($oldDrive.Name -eq $newDrive.Name) { $largestBytes } else { $remainingBytes }
+    [long]$requiredSpace = if ($copySpace -gt 0) { $copySpace + 256MB } else { 0 }
+    if ($newDrive.AvailableFreeSpace -lt $requiredSpace) {
+        throw "新目标卷空间不足：需要至少 $(Format-Bytes $requiredSpace)，当前可用 $(Format-Bytes $newDrive.AvailableFreeSpace)。"
+    }
+
+    Write-Section '扩展存储目录切换计划'
+    Write-Host "现目录：$($OldPaths.StoreRoot)"
+    Write-Host "新目录：$($destinationPaths.StoreRoot)"
+    Write-Host "映射文件：$($routed.Count) 个，共 $(Format-Bytes $totalBytes)"
+    if ($remainingEntries.Count -lt $routed.Count) {
+        Write-Host "已恢复切换进度：$($routed.Count - $remainingEntries.Count) 个；剩余 $($remainingEntries.Count) 个 ($(Format-Bytes $remainingBytes))" -ForegroundColor Yellow
+    }
+    Write-Host "同卷切换：$($oldDrive.Name -eq $newDrive.Name)；所需临时空间：$(Format-Bytes $requiredSpace)"
+    if (-not $Execute) {
+        Write-Host '当前为预演，没有移动任何文件。确认后加 -Execute。' -ForegroundColor Yellow
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $destinationPaths.PayloadPath -PathType Container)) {
+        New-Item -ItemType Directory -Path $destinationPaths.PayloadPath -Force | Out-Null
+    }
+    foreach ($entry in $routed) {
+        Assert-NotCancelled
+        Invoke-RelocateStoreEntry -Entry $entry -Manifest $manifest -OldPaths $OldPaths -DestinationPaths $destinationPaths
+    }
+
+    $manifest.StoreRoot = $destinationPaths.StoreRoot
+    Save-Manifest $manifest $destinationPaths
+    if (-not (Test-Path -LiteralPath $destinationPaths.ManifestPath -PathType Leaf)) {
+        throw '新目录迁移清单写入失败；旧清单仍保留。'
+    }
+    Remove-Item -LiteralPath $OldPaths.ManifestPath -Force
+    foreach ($directory in @($OldPaths.MetadataPath, $OldPaths.PayloadPath, $OldPaths.InstallStore)) {
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            $firstChild = Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1
+            if ($null -eq $firstChild) { Remove-Item -LiteralPath $directory }
+        }
+    }
+    Write-Host '扩展存储目录切换完成；全部源链接已经指向新位置。' -ForegroundColor Green
 }
 
 function Invoke-InteractiveMenu {
@@ -1146,7 +1456,13 @@ try {
         'Audit'   { Invoke-Audit $paths }
         'Reconcile' { Invoke-Reconcile $paths }
         'Restore' { Invoke-Restore $paths }
+        'RelocateStore' { Invoke-RelocateStore $paths }
     }
+}
+catch [OperationCanceledException] {
+    Write-Host ''
+    Write-Host "已停止：$($_.Exception.Message)" -ForegroundColor Yellow
+    exit 2
 }
 catch {
     Write-Host ''

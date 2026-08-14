@@ -17,6 +17,21 @@ try {
     New-Item -ItemType Directory -Path $patchRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $storeRoot -Force | Out-Null
 
+    $linkProbeTarget = Join-Path $patchRoot '.link-probe-target'
+    $linkProbePath = Join-Path $patchRoot '.link-probe'
+    [IO.File]::WriteAllText($linkProbeTarget, 'probe')
+    try {
+        New-Item -ItemType SymbolicLink -Path $linkProbePath -Target $linkProbeTarget -ErrorAction Stop | Out-Null
+    }
+    catch {
+        Write-Warning '跳过迁移烟雾测试：当前进程没有创建文件符号链接的权限。请以管理员身份运行测试，或开启 Windows 开发者模式。'
+        return
+    }
+    finally {
+        if (Test-Path -LiteralPath $linkProbePath) { [IO.File]::Delete($linkProbePath) }
+        Remove-Item -LiteralPath $linkProbeTarget -Force -ErrorAction SilentlyContinue
+    }
+
     # Runtime fixtures deliberately exceed the candidate threshold.
     $fixture = Join-Path $patchRoot 'Patch1.mpk'
     $stream = [IO.File]::Open($fixture, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -36,6 +51,16 @@ try {
 
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
     if ($LASTEXITCODE -ne 0) { throw '校验烟雾测试失败。' }
+
+    $newStoreRoot = Join-Path $targetRoot 'store-new'
+    New-Item -ItemType Directory -Path $newStoreRoot -Force | Out-Null
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action RelocateStore -Execute `
+        -GameRoot $gameRoot -StoreRoot $storeRoot -NewStoreRoot $newStoreRoot
+    if ($LASTEXITCODE -ne 0) { throw '扩展存储目录切换烟雾测试失败。' }
+    $storeRoot = $newStoreRoot
+
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '切换扩展存储目录后的校验失败。' }
 
     # Simulate a legitimate official patcher append through the routed source path.
     $updateStream = [IO.File]::Open($fixture, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -64,7 +89,7 @@ try {
     if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw '恢复后测试文件仍是重解析点。'
     }
-    Write-Host '跨卷迁移、校验、恢复烟雾测试通过。' -ForegroundColor Green
+    Write-Host '跨卷迁移、目录切换、校验、恢复烟雾测试通过。' -ForegroundColor Green
 }
 finally {
     if (Test-Path -LiteralPath $sourceRoot) { Remove-Item -LiteralPath $sourceRoot -Recurse -Force }
