@@ -1,138 +1,230 @@
-# YYSLS Storage Router
+# 燕云资源分盘助手
 
-一个面向 Windows 10/11 的《燕云十六声》跨 NTFS 分区存储工具。它把若干完整的官方 `.mpk` 容器复制到另一块 NTFS 卷，完成 SHA-256 校验后，在原路径创建文件符号链接。启动器和游戏仍访问原来的文件名，实际字节由扩展卷承载。
+> 一块盘装不下，两块盘合起来明明还有空间。让《燕云十六声》继续使用原安装目录，把一部分真实数据安全放到另一块 NTFS 分区。
 
-## 它解决什么问题
+[![Release](https://img.shields.io/github/v/release/h0ll0w-AkuZr0guY/YYSLS-Storage-Router?display_name=tag&sort=semver)](https://github.com/h0ll0w-AkuZr0guY/YYSLS-Storage-Router/releases/latest)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows)
+![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell)
+[![MIT License](https://img.shields.io/badge/License-MIT-2E8B57.svg)](./LICENSE)
 
-官方 PC 启动器支持分包下载，但当前仍要求一个安装目录。两个分区的剩余空间合计足够、任一分区单独不足时，本工具可以迁出一部分已完成资源，给原安装分区腾出空间。
+![燕云资源分盘助手主界面](./docs/images/gui-overview.png)
 
-逻辑资源包与磁盘文件并非一一对应。例如“青州 3.5G”会与其他资源混合写入多个 `Patch*.mpk` 容器。本工具只迁移完整容器，不解包、不修改容器、不篡改官方清单，也不会宣称迁出的某个容器只属于某张地图。
+## 你可能正卡在这个场景
 
-## 风险边界
+游戏完整资源接近 180 GiB。D 盘还有 25 GiB，E 盘还有 20 GiB，合起来明明够装下一批新资源，官方启动器却只能认一个安装目录。
 
-- 工具只使用 Windows NTFS 文件符号链接，不注入进程、不读取内存、不改网络流量、不改游戏内容。
-- 微软文档说明，普通文件打开操作会跟随符号链接访问目标；删除链接只删除链接本身。部分应用可显式选择把重解析点当作链接对象处理，因此无法仅凭 Windows 机制保证所有未来启动器版本兼容。
-- 《燕云十六声》官方公平运营公告打击破坏公平性的第三方辅助软件，但官方公开文档没有对游戏资源符号链接作出书面许可。任何第三方都无法替官方承诺“绝不会封号”。保守用户应先向官方客服取得书面确认。
-- 建议第一次只迁移约 3.5–4 GiB，执行启动器资源校验并进入对应场景测试。遇到异常先退出启动器，再运行恢复。
+燕云资源分盘助手做的事情很像“仓库换址”：
 
-## 安全设计
+- 启动器和游戏仍去 D 盘原地址找 `Patch64.mpk`；
+- 工具把完整容器搬进 E 盘，在原地址留下 Windows 文件符号链接；
+- 游戏沿着链接找到真实文件，不需要知道仓库已经换了位置；
+- 想撤销时，点击【释放 E】，工具会校验并把容器安全搬回 D 盘。
 
-- 默认只分析或预演，真实迁移必须同时提供 `-Execute -AcceptCompatibilityRisk`。
-- 拒绝在游戏或启动器仍运行时操作。
-- 只选择根资源目录中大于 64 MiB、名称符合 `Patch数字.mpk` 的普通文件。
-- 每个文件先复制到目标卷，再对源和目标计算 SHA-256。
-- 原文件临时改名后创建链接；链接创建失败时自动把原文件改回。
-- 每个步骤写入独立安装清单，支持完整校验和恢复。
-- 不修改 `Patch.mpkdb`、分包清单、启动器、DLL、EXE、反作弊文件或锁文件。
+```mermaid
+flowchart LR
+    A["官方启动器 / 游戏"] --> B["D:\\...\\Patch64.mpk<br/>原路径不变"]
+    B --> C["NTFS 文件符号链接"]
+    C --> D["E:\\...\\Patch64.mpk<br/>真实字节"]
+```
 
-## 快速开始
+项目不注入进程，不修改游戏逻辑，不改封包内容，也不伪造官方资源索引。它只管理完整 `Patch*.mpk` 容器在两个 NTFS 卷之间的物理位置。
 
-先正常退出游戏和官方启动器。双击 `Start-GUI.cmd` 打开“燕云资源分盘助手”；程序会尽量自动识别游戏目录和另一块 NTFS 卷，也可以在窗口顶部手动选择：
+## 三步开始
 
-1. 左侧选择“青州”“止戈”等官方逻辑包。包名只是“当时为谁腾空间”的批次标签，不表示右侧容器归这个包独占。
-2. 右侧检查将要移动的完整 `Patch*.mpk` 共享容器、源路径和目标路径。
-3. 点击主按钮。已下载包显示“一键迁移并校验”；未下载包会根据源卷缺口显示“直接官方下载”或“腾出缺口并下载”。
-4. 某个批次已有扩展盘映射时，该行会显示“释放 E”。点击后，工具把共享容器校验并搬回游戏盘，随后删除 E 盘副本和映射关系。
-5. 完整校验、断链修复、接受官方更新等低频功能统一放在“工具与恢复”菜单中。
+1. 从 [Releases](https://github.com/h0ll0w-AkuZr0guY/YYSLS-Storage-Router/releases/latest) 下载最新 ZIP，解压到任意普通文件夹。
+2. 完全退出游戏和官方启动器，双击 `Start-GUI.cmd`，接受 Windows 管理员权限提示。
+3. 选择游戏目录和扩展存储目录，在左侧点一个逻辑包，确认右侧计划后点击主按钮。
 
-对尚未下载的逻辑包，工具使用保守公式 `所需腾出 = max(0, 包体大小 + 2 GiB 缓冲 - 源卷当前可用空间)`。空间已经足够时不迁移任何文件，只保存基线并打开官方启动器；空间不足时只迁出覆盖缺口所需的完整容器。用户仍需在官方界面确认下载。下载完成并关闭启动器后，在“工具与恢复”中接受官方更新，工具会先做完整 SHA-256 一致性检查，通过后才更新可信基线并保留旧哈希历史。
+首次使用建议只迁移约 3.5～4 GiB，完成官方资源校验并实际进入对应地图或玩法。项目已在真实安装中验证青州、止戈和侠境映射；止戈曾完成游戏内游玩验证。
 
-所有后台操作均可点击“停止当前操作”。复制和哈希按数据块响应取消，文件替换与链接切换只在单文件事务边界停止。已有映射后重新选择扩展存储位置，会进入目录切换流程：逐文件复制、校验、切换链接，再删除旧实体；同卷切换只需要容纳一个最大容器的临时空间。
+## 界面会替你做决定
 
-GUI 会请求管理员权限；拒绝 UAC 后仍可用命令行做只读分析。`Start.cmd` 提供传统菜单，`Start-Admin.cmd` 提供管理员菜单。
+### 空间够：什么也不搬，直接交给官方
 
-命令行方式更适合审计：
+如果 D 盘已经能容纳“待下载包体 + 2 GiB 缓冲”，工具不会为了看起来忙碌而迁移文件，只保存下载基线并打开官方启动器。
+
+### 空间不够：只搬刚好覆盖缺口的完整容器
+
+![空间缺口下载规划](./docs/images/gui-download-plan.png)
+
+计算公式很朴素：
+
+```text
+需要腾出的空间 = max(0, 包体大小 + 2 GiB 缓冲 - D 盘当前可用空间)
+```
+
+例如待下载资源需要 18.82 GiB，而 D 盘只剩 5 GiB，工具会规划覆盖缺口所需的完整共享容器。迁移和校验完成后，仍由官方启动器下载资源。
+
+### 改主意了：一键释放扩展盘
+
+左侧已有腾挪批次的行会出现【释放 E】。点击后，工具把这些共享容器逐个搬回游戏盘、比较 SHA-256、恢复普通文件，再删除扩展盘副本。
+
+这会让 E 盘增加约等量可用空间，D 盘减少约等量可用空间。它清空的是映射环境，不会把“青州”“止戈”等标签误当成文件所有权，更不会顺手删掉混在同一容器里的公共资源。
+
+## 为什么包名旁边写着“共享容器”
+
+“青州 3.53 GiB”“止戈 4.08 GiB”是玩家看到的逻辑包；磁盘上的 `Patch64.mpk`、`Patch170.mpk` 是物理容器。两者更像“购物清单”和“货车”：
+
+- 一张购物清单上的东西会分散装进许多货车；
+- 一辆货车也会同时装着多张清单里的东西；
+- 因此不能因为一辆货车是在下载止戈前迁走的，就断言整辆车只属于止戈。
+
+实测止戈的 52,931 个逻辑条目横跨全部 300 个主容器。项目只迁移完整容器，不拆包，不重写 `Patch.mpkdb`。这牺牲了一点“按包精确分盘”的想象空间，换来更清楚、可审计的安全边界。
+
+## 每个文件都是一笔小事务
+
+真实迁移不是“先剪切，再祈祷”。每个容器都会依次经历：
+
+1. 复制到扩展卷临时位置；
+2. 对源文件和目标文件计算完整 SHA-256；
+3. 哈希一致后暂存原文件；
+4. 在原路径创建指向目标的文件符号链接；
+5. 验证链接可以读取且指向正确目标；
+6. 写入独立安装清单，进入下一个容器。
+
+链接创建失败时，原文件会立即复原。复制和哈希可以随时请求停止；路径交换只会停在单文件事务边界，不会故意把用户留在“源文件已走、链接还没建好”的半截状态。
+
+![可安全停止的后台操作](./docs/images/gui-safe-cancel.png)
+
+## 它会做什么，也明确不做什么
+
+| 会做 | 不会做 |
+| --- | --- |
+| 跨 NTFS 卷迁移完整 `Patch数字.mpk` | 注入游戏、读取内存或修改网络流量 |
+| 迁移前后执行 SHA-256 校验 | 解包、改包或重写 `Patch.mpkdb` |
+| 自动规划下载所需空间缺口 | 承诺某个逻辑包 100% 写入扩展盘 |
+| 检查断链、重复副本和错误指向 | 把逻辑包标签当作物理文件所有权 |
+| 安全切换扩展存储目录 | 在游戏或启动器运行时移动资源 |
+| 一键释放 E 并恢复普通文件 | 替官方承诺任何账号处罚结论 |
+
+## 官方更新与卸载
+
+官方补丁器通过普通文件句柄写入已路由容器时，新增字节会沿符号链接进入扩展卷。若启动器采用“新文件替换旧文件”，链接也可能被普通文件替换，所以更新后应运行“检查全部映射环境”。
+
+官方更新可以合法改变文件长度和哈希。菜单中的“接受选中包的官方更新”会先验证 D 盘入口仍指向清单目标，并比较双端 SHA-256；通过后才把新哈希记为可信基线，旧值保留在版本历史中。
+
+官方卸载逻辑包后，磁盘可用空间不一定立刻增加同等大小。止戈实测中，补丁器将约 2.70 GiB 条目标记为删除，但当轮只物理压实约 25.89 MiB，因为仍有公共资源留在混装容器里。详细证据和“逻辑删除量 / 物理回收量”的区别见 [官方卸载与空间回收实验](./docs/STORAGE-RECLAIM.md)。
+
+## 风险边界，请认真看一次
+
+- 本项目使用 Windows 官方提供的 NTFS 文件符号链接机制，不接触战斗逻辑、账号数据和反作弊进程。
+- 官方公开文档没有对游戏资源符号链接给出书面许可，第三方项目无法替官方承诺“绝不会封号”。高度谨慎的用户应先向官方客服取得书面确认。
+- 启动器未来版本可能改变文件更新或删除方式。第一次迁移后，请执行官方资源校验并进入游戏实测。
+- 工具拒绝在检测到游戏或启动器进程时修改映射；遇到异常先关闭两者，再运行映射环境检查。
+- 不要把账号、UDID、完整日志、含个人目录名的截图或游戏资源文件上传到 Issue。
+
+微软文档说明，普通文件访问会跟随符号链接到目标，而标准 `DeleteFile` 删除的是链接本身，不会自动删除目标。这也是项目必须分别审计 D 盘入口和 E 盘实体的原因。
+
+## 常见问题
+
+<details>
+<summary><strong>能不能把“止戈”完整地直接下载到 E 盘？</strong></summary>
+
+当前不能可靠做到。官方补丁器会把一个逻辑包分散写入全部主容器，空间预检仍读取游戏目录所在卷。工具会先迁出覆盖空间缺口的完整容器，再让官方启动器下载；只有落入已路由容器的新增字节会进入 E 盘。
+</details>
+
+<details>
+<summary><strong>为什么官方卸载了资源，E 盘上的腾挪批次还在？</strong></summary>
+
+官方卸载处理逻辑条目，本工具管理物理容器位置。两套状态彼此独立。健康容器可能仍含大量公共资源，所以“修复映射状态”不会删除它们；想清空扩展盘时点击对应行的【释放 E】。
+</details>
+
+<details>
+<summary><strong>扩展盘目录以后还能换吗？</strong></summary>
+
+可以。点击“选择或切换位置”，工具会逐文件复制到新目录、校验、切换原路径链接，再删除旧实体。同一分区内换目录只需要“最大单个容器 + 256 MiB”的临时空间；跨分区切换需要新卷容纳全部剩余映射。
+</details>
+
+<details>
+<summary><strong>机械硬盘能不能作为扩展盘？</strong></summary>
+
+文件系统只要是 NTFS，工具层面可以工作；实际加载速度仍受硬盘随机读取能力影响。高频访问资源更适合 SSD，机械盘更适合低频内容或临时周转。
+</details>
+
+<details>
+<summary><strong>Windows 提示脚本来源未知怎么办？</strong></summary>
+
+项目当前没有商业代码签名证书。请只从本仓库 Releases 下载，对照发布页提供的 SHA-256；仍不放心时，可以直接阅读 `.ps1` 源码并从源码运行。不要从网盘二次打包或陌生群文件获取。
+</details>
+
+## 命令行审计
+
+普通用户优先使用 GUI。需要查看计划、写自动化或审计脚本时再展开：
+
+<details>
+<summary><strong>PowerShell 示例</strong></summary>
 
 ```powershell
-# 1. 只读分析
+# 只读分析
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
   -Action Analyze `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data'
 
-# 2. 预演迁移 3.5 GiB，不改文件
+# 预演迁移 3.5 GiB
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
   -Action Migrate -MoveGiB 3.5 `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data'
 
-# 3. 执行迁移
+# 执行迁移
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
   -Action Migrate -MoveGiB 3.5 -Execute -AcceptCompatibilityRisk `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data'
 
-# 4. 完整 SHA-256 校验
+# 完整校验
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
   -Action Verify `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data'
 
-# 5. 恢复预演与执行
+# 预演清空 pvp 标签下的映射；确认后追加 -Execute
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
-  -Action Restore `
+  -Action ReleaseMapping -PlanLabel pvp `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data'
 
-powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
-  -Action Restore -Execute `
-  -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
-
-# 6. 预演切换扩展存储目录
+# 预演切换扩展存储目录
 powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
   -Action RelocateStore `
   -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data' `
-  -NewStoreRoot 'E:\another-folder\YYSLS-Storage-Router-data'
+  -StoreRoot 'E:\YYSLS-Storage-Router-data' `
+  -NewStoreRoot 'F:\YYSLS-Storage-Router-data'
 ```
+</details>
 
-创建文件符号链接通常需要管理员权限；Windows 开发者模式开启时可以非管理员创建。权限不足时工具会在删除任何原文件前自动复原并停止。
+## 深入了解
 
-## 更新后的行为
+- [设计原理与事务边界](./docs/DESIGN.md)
+- [官方下载行为实验](./docs/DOWNLOAD-EXPERIMENT.md)
+- [官方卸载与物理空间回收](./docs/STORAGE-RECLAIM.md)
+- [映射生命周期、残留和恢复](./docs/LIFECYCLE.md)
+- [视频介绍流程与跨游戏类比](./docs/VIDEO-GUIDE.md)
+- [贡献指南](./CONTRIBUTING.md)
+- [安全问题报告](./SECURITY.md)
 
-官方启动器若以普通文件写入方式更新已路由的 `.mpk`，写入会落到扩展卷。若启动器通过“新文件替换旧文件”的方式更新，原符号链接可能被替换为 D 盘普通文件。更新后运行 `Verify`：工具会报告链接是否仍存在。目标卷中的旧容器不会被自动删除，避免误删数据。
+## 参与项目
 
-官方更新可能合法改变已路由容器的长度和哈希。默认 `Verify` 会把这种变化标为需要确认，不会擅自覆盖旧基线。确认官方更新已完成、游戏与启动器均已退出后，可以显式接受新基线，同时保留旧版本审计记录：
+欢迎提交兼容性结果、文档修正和可复现的问题。一个有价值的 Issue 通常包含：
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
-  -Action Verify -Execute -AcceptOfficialUpdates `
-  -GameRoot 'D:\yysls' `
-  -StoreRoot 'E:\yysls_extend\YYSLS-Storage-Router-data'
-```
+- Windows 版本与文件系统；
+- 官方启动器版本；
+- 迁移容器数量与 `Verify` / `Audit` 结果；
+- 官方资源校验结果；
+- 已脱敏的最小日志片段。
 
-“把尚未下载的逻辑包全部直接写到扩展卷”没有开放：实测证明官方补丁器把一个逻辑包分散写入全部主容器，且空间预检仍读取游戏目录所在卷。当前工作流只在源卷无法容纳“包体 + 2 GiB 缓冲”时迁移空间缺口，再由官方启动器补充下载；已路由容器中的那部分新增字节会跟随链接进入扩展卷。
+请不要上传任何 `.mpk` 游戏资源。本项目只分享工具代码、实验方法和可审计结论。
 
-仓库内的只读 [`download-probe.ps1`](./download-probe.ps1) 可以保存下载前基线并比较下载结果，不会修改官方配置或资源。实验步骤和字段解释见 [`docs/DOWNLOAD-EXPERIMENT.md`](./docs/DOWNLOAD-EXPERIMENT.md)。
+## 许可与声明
 
-## 官方卸载、实际占盘与释放 E
+代码以 [MIT License](./LICENSE) 发布。项目与网易或《燕云十六声》官方没有隶属、授权或背书关系；游戏名称与相关商标归其权利人所有。
 
-官方逻辑包卸载与本工具的腾挪批次彼此独立。以“止戈”为例，官方删除的是 `Patch.mpkdb` 与补丁清单中归属止戈的逻辑条目；本工具标为 `pvp` 的 7 个文件，只是下载前为了给 D 盘腾空间而随机选出的完整共享容器。它们原本就含有核心资源和其他包内容，止戈下载也同时写入了其余数百个容器。因此不能把“止戈标签”解释为“这 7 个文件可随止戈整包删除”。
+参考资料：
 
-当前实测中，官方启动器确实识别了止戈卸载：日志记录约 2.70 GiB 逻辑条目进入删除列表，但同一次运行只压实了一个垃圾比例达到阈值的容器，实际物理压实约 25.89 MiB。其余已失效区段留在共享容器内部，供补丁器后续复用；文件长度和磁盘可用空间不会立即按 4.1 GiB 同步变化。这个行为来自当前启动器 `1.9.65` 的本机实验，不应外推为所有版本都固定如此。详细证据见 [`docs/STORAGE-RECLAIM.md`](./docs/STORAGE-RECLAIM.md)。
-
-左侧逻辑包行的“释放 E”解决的是扩展盘占用：工具读取目标实体的当前实际大小，确认 D 盘有足够空间，逐文件复制回 D 盘并比较双端 SHA-256，再把符号链接替换为普通文件，最后删除 E 盘副本。它会让 E 盘增加约等量可用空间、D 盘减少约等量可用空间，整机总占用基本不变。若目标是减少整机总占用，应继续使用官方分包删除与官方压实逻辑；项目不会自行重写 `Patch.mpkdb` 或拆改共享 `.mpk`。
-
-## 断链、重复副本与恢复
-
-官方删除分包后建议运行 `router.ps1 -Action Audit`，或在 GUI 的“工具与恢复”中检查全部映射环境。Windows 的标准 `DeleteFile` 行为是删除符号链接本身而保留目标，因此启动器采用不同删除路径时可能留下 E 盘孤儿文件。`Reconcile` 提供默认只预演的故障协调；菜单中的“修复选中批次的断链或重复副本”会执行相同规则：只自动处理断链、过期清单状态，以及经过 SHA-256 证明与 D 盘文件完全相同的 E 盘重复副本。健康映射不会被该命令清空，请直接点击相应逻辑包行的“释放 E”。完整状态表与恢复命令见 [`docs/LIFECYCLE.md`](./docs/LIFECYCLE.md)。
-
-## 项目状态
-
-当前版本是面向真实安装结构验证的早期版本。首次迁移后请在 Issue 中附上以下非隐私信息：Windows 版本、官方启动器版本、迁移文件数、`Verify` 结果、启动器资源校验结果。不要上传账号、UDID、完整启动器日志或游戏目录截图中的个人信息。
-
-录制介绍视频、讲解实现原理或移植思路时，可直接使用 [`docs/VIDEO-GUIDE.md`](./docs/VIDEO-GUIDE.md) 中的流程、口播要点和跨游戏类比。
-
-## 依据与延伸阅读
-
-- [微软：mklink 命令](https://learn.microsoft.com/windows-server/administration/windows-commands/mklink)
-- [微软：创建符号链接](https://learn.microsoft.com/windows/win32/fileio/creating-symbolic-links)
-- [微软：符号链接对文件系统函数的影响](https://learn.microsoft.com/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions)
-- [《燕云十六声》PC 安装指引与配置说明](https://www.yysls.cn/news/update/20241225/40412_1200141.html)
+- [Microsoft：mklink](https://learn.microsoft.com/windows-server/administration/windows-commands/mklink)
+- [Microsoft：创建符号链接](https://learn.microsoft.com/windows/win32/fileio/creating-symbolic-links)
+- [Microsoft：符号链接对文件系统函数的影响](https://learn.microsoft.com/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions)
+- [《燕云十六声》PC 安装指引](https://www.yysls.cn/news/update/20241225/40412_1200141.html)
 - [《燕云十六声》公平运营公告](https://www.yysls.cn/news/update/20241225/40412_1157210.html)
-- [官方关于 PC 分包下载功能的说明](https://www.yysls.cn/news/official/20260612/37780_1304101.html)
-
-## 许可
-
-MIT。项目与网易或《燕云十六声》官方无隶属或背书关系。
+- [官方 PC 分包下载说明](https://www.yysls.cn/news/official/20260612/37780_1304101.html)

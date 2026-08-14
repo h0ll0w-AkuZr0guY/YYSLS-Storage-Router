@@ -394,9 +394,9 @@ $subtitleLabel.Location = New-Object Drawing.Point(26, 53)
 $header.Controls.Add($subtitleLabel)
 
 $adminBadge = New-Object Windows.Forms.Label
-$adminBadge.Text = if (Test-IsAdministrator) { '管理员模式' } else { '只读模式' }
+$adminBadge.Text = if (-not [string]::IsNullOrWhiteSpace($script:RenderPreviewPath)) { '界面预览' } elseif (Test-IsAdministrator) { '管理员模式' } else { '只读模式' }
 $adminBadge.ForeColor = [Drawing.Color]::White
-$adminBadge.BackColor = if (Test-IsAdministrator) { $colorSuccess } else { $colorWarning }
+$adminBadge.BackColor = if (-not [string]::IsNullOrWhiteSpace($script:RenderPreviewPath)) { $colorPrimary } elseif (Test-IsAdministrator) { $colorSuccess } else { $colorWarning }
 $adminBadge.TextAlign = 'MiddleCenter'
 $adminBadge.Size = New-Object Drawing.Size(92, 28)
 $adminBadge.Anchor = 'Top,Right'
