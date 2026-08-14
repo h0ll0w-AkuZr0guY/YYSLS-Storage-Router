@@ -98,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\router.ps1 `
 
 ## 删除、残留与恢复
 
-官方删除分包后建议运行 `router.ps1 -Action Audit`，或在 GUI 中点击“映射环境检查”。Windows 的标准 `DeleteFile` 行为是删除符号链接本身而保留目标，因此启动器采用不同删除路径时可能留下 E 盘孤儿文件。`Reconcile` 提供默认只预演的保守协调：只自动处理断链、过期清单状态，以及经过 SHA-256 证明与 D 盘文件完全相同的 E 盘重复副本。完整状态表与恢复命令见 [`docs/LIFECYCLE.md`](./docs/LIFECYCLE.md)。
+官方删除分包后建议运行 `router.ps1 -Action Audit`，或在 GUI 中点击“映射环境检查”。Windows 的标准 `DeleteFile` 行为是删除符号链接本身而保留目标，因此启动器采用不同删除路径时可能留下 E 盘孤儿文件。`Reconcile` 提供默认只预演的保守协调；GUI 的“保守协调残留”会执行相同规则：只自动处理断链、过期清单状态，以及经过 SHA-256 证明与 D 盘文件完全相同的 E 盘重复副本。完整状态表与恢复命令见 [`docs/LIFECYCLE.md`](./docs/LIFECYCLE.md)。
 
 ## 项目状态
 

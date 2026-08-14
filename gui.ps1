@@ -446,6 +446,13 @@ $acceptUpdatesButton.Anchor = 'Top,Right'
 $acceptUpdatesButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 296), 82)
 $configPanel.Controls.Add($acceptUpdatesButton)
 
+$reconcileButton = New-Object Windows.Forms.Button
+$reconcileButton.Text = '保守协调残留'
+$reconcileButton.Size = New-Object Drawing.Size(132, 28)
+$reconcileButton.Anchor = 'Top,Right'
+$reconcileButton.Location = New-Object Drawing.Point(($form.ClientSize.Width - 438), 82)
+$configPanel.Controls.Add($reconcileButton)
+
 $warningPanel = New-Object Windows.Forms.Panel
 $warningPanel.Dock = 'Top'
 $warningPanel.Height = 45
@@ -648,7 +655,7 @@ function Append-Log {
 
 function Set-UiBusy {
     param([bool]$Busy, [string]$Message = '')
-    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $auditButton, $acceptUpdatesButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
+    foreach ($control in @($previewButton, $migrateButton, $verifyButton, $restoreButton, $launcherButton, $refreshButton, $auditButton, $acceptUpdatesButton, $reconcileButton, $gameBrowseButton, $storeBrowseButton, $packageGrid)) {
         $control.Enabled = -not $Busy
     }
     $progressBar.Style = if ($Busy) { 'Marquee' } else { 'Blocks' }
@@ -978,6 +985,18 @@ $refreshButton.Add_Click({ Refresh-AllState })
 $auditButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
     try { Start-BackendOperation -Action 'Audit' -Package $script:SelectedPackage -Stage '映射环境检查' } catch { Append-Log $_.Exception.Message $colorDanger }
+})
+$reconcileButton.Add_Click({
+    if ($null -eq $script:SelectedPackage) { return }
+    $package = $script:SelectedPackage
+    $message = "请先完全退出游戏和官方启动器。`r`n`r`n工具将协调「$($package.Name)」的安全残留：清理断链和过期清单状态；只有 D/E 普通文件经完整 SHA-256 证明相同时，才删除 E 盘重复副本。孤儿目标、内容冲突和错误指向不会自动删除。继续吗？"
+    if ([Windows.Forms.MessageBox]::Show($message, '确认保守协调残留', 'YesNo', 'Warning') -ne 'Yes') { return }
+    try {
+        Start-BackendOperation -Action 'Reconcile' -Package $package -Execute -Stage '保守协调残留'
+    }
+    catch {
+        Append-Log $_.Exception.Message $colorDanger
+    }
 })
 $acceptUpdatesButton.Add_Click({
     if ($null -eq $script:SelectedPackage) { return }
