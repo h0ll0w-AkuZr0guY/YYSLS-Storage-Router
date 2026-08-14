@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Audit', 'Reconcile', 'Restore', 'RelocateStore')]
+    [ValidateSet('Analyze', 'Migrate', 'Verify', 'Audit', 'Reconcile', 'Restore', 'ReleaseMapping', 'RelocateStore')]
     [string]$Action = 'Analyze',
 
     [string]$GameRoot = 'D:\yysls',
@@ -34,7 +34,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:ToolName = 'YYSLS Storage Router'
-$script:ToolVersion = '0.4.0'
+$script:ToolVersion = '0.5.0'
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-Section {
@@ -63,6 +63,41 @@ function Get-PropertySum {
     foreach ($item in $Items) {
         $sum += [long]$item.$PropertyName
     }
+    return $sum
+}
+
+function Get-EntryCurrentBytes {
+    param([Parameter(Mandatory = $true)]$Entry)
+
+    $targetProperty = $Entry.PSObject.Properties['TargetPath']
+    if ($null -ne $targetProperty -and
+        -not [string]::IsNullOrWhiteSpace([string]$targetProperty.Value) -and
+        (Test-Path -LiteralPath ([string]$targetProperty.Value) -PathType Leaf)) {
+        return [long](Get-Item -LiteralPath ([string]$targetProperty.Value) -Force).Length
+    }
+
+    $sourceProperty = $Entry.PSObject.Properties['SourcePath']
+    if ($null -ne $sourceProperty -and
+        -not [string]::IsNullOrWhiteSpace([string]$sourceProperty.Value) -and
+        (Test-Path -LiteralPath ([string]$sourceProperty.Value) -PathType Leaf)) {
+        $sourceItem = Get-Item -LiteralPath ([string]$sourceProperty.Value) -Force
+        if (($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            return [long]$sourceItem.Length
+        }
+    }
+
+    $bytesProperty = $Entry.PSObject.Properties['Bytes']
+    if ($null -ne $bytesProperty -and $null -ne $bytesProperty.Value) {
+        return [long]$bytesProperty.Value
+    }
+    return [long]0
+}
+
+function Get-EntryCurrentBytesSum {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][array]$Entries)
+
+    [long]$sum = 0
+    foreach ($entry in $Entries) { $sum += Get-EntryCurrentBytes $entry }
     return $sum
 }
 
@@ -554,7 +589,7 @@ function Show-Analysis {
     $candidates = @(Get-Candidates $Paths $manifest)
     $routed = @(Get-RoutedEntries $manifest)
     [long]$candidateBytes = Get-PropertySum -Items $candidates -PropertyName 'Length'
-    [long]$routedBytes = Get-PropertySum -Items $routed -PropertyName 'Bytes'
+    [long]$routedBytes = Get-EntryCurrentBytesSum -Entries $routed
     $gameDrive = Get-DriveInfoForPath $Paths.GameRoot
     $storeDrive = Get-DriveInfoForPath $Paths.StoreRoot
 
@@ -700,7 +735,7 @@ function Invoke-Migrate {
     [long]$alreadyMappedBytes = 0
     if (-not [string]::IsNullOrWhiteSpace($PlanLabel)) {
         $labelEntries = @(Select-RoutedEntries -Manifest $manifest -Label $PlanLabel)
-        $alreadyMappedBytes = Get-PropertySum -Items $labelEntries -PropertyName 'Bytes'
+        $alreadyMappedBytes = Get-EntryCurrentBytesSum -Entries $labelEntries
     }
     [long]$targetBytes = [Math]::Max([long]0, ([long]$requestedBytes - [long]$alreadyMappedBytes))
     if ($targetBytes -eq 0) {
@@ -1153,14 +1188,21 @@ function Invoke-Restore {
         return
     }
 
-    [long]$restoreBytes = Get-PropertySum -Items $routed -PropertyName 'Bytes'
+    [long]$restoreBytes = Get-EntryCurrentBytesSum -Entries $routed
     $gameDrive = Get-DriveInfoForPath $Paths.GameRoot
     if ($gameDrive.AvailableFreeSpace -lt ($restoreBytes + 256MB)) {
         throw "源卷空间不足，恢复需要至少 $(Format-Bytes ($restoreBytes + 256MB))。"
     }
 
-    Write-Section '恢复计划'
-    Write-Host "将恢复 $($routed.Count) 个文件，共 $(Format-Bytes $restoreBytes)。"
+    $releaseMode = $Action -eq 'ReleaseMapping'
+    Write-Section $(if ($releaseMode) { '释放扩展盘计划' } else { '恢复计划' })
+    if ($releaseMode) {
+        Write-Host "将清空 $($routed.Count) 条映射，共 $(Format-Bytes $restoreBytes)：容器安全搬回游戏盘，校验后删除扩展盘副本。"
+        Write-Host '这些容器可能混有多个逻辑包；本操作不会把标签当作文件所有权，也不会删除共享容器内容。' -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "将恢复 $($routed.Count) 个文件，共 $(Format-Bytes $restoreBytes)。"
+    }
     if (-not $Execute) {
         Write-Host '当前为预演。确认后加 -Execute。' -ForegroundColor Yellow
         return
@@ -1171,7 +1213,12 @@ function Invoke-Restore {
         Invoke-RestoreEntry -Entry $entry -Manifest $manifest -Paths $Paths
     }
     Remove-EmptyPayloadDirectory $Paths
-    Write-Host '恢复完成。原路径已经变回普通文件。' -ForegroundColor Green
+    if ($releaseMode) {
+        Write-Host '扩展盘释放完成。原路径已经变回普通文件，扩展盘副本已删除。' -ForegroundColor Green
+    }
+    else {
+        Write-Host '恢复完成。原路径已经变回普通文件。' -ForegroundColor Green
+    }
 }
 
 function Invoke-RelocateStoreEntry {
@@ -1339,16 +1386,17 @@ function Invoke-RelocateStore {
         }
     }
 
-    [long]$totalBytes = Get-PropertySum -Items $routed -PropertyName 'Bytes'
+    [long]$totalBytes = Get-EntryCurrentBytesSum -Entries $routed
     $remainingEntries = @($routed | Where-Object {
         $desiredTarget = Get-NormalizedPath (Join-Path $destinationPaths.PayloadPath ([IO.Path]::GetFileName($_.SourcePath)))
         (Get-NormalizedPath $_.TargetPath) -ne $desiredTarget
     })
-    [long]$remainingBytes = Get-PropertySum -Items $remainingEntries -PropertyName 'Bytes'
-    [long]$largestBytes = if ($remainingEntries.Count -gt 0) {
-        [long](($remainingEntries | Sort-Object Bytes -Descending | Select-Object -First 1).Bytes)
+    [long]$remainingBytes = Get-EntryCurrentBytesSum -Entries $remainingEntries
+    [long]$largestBytes = 0
+    foreach ($remainingEntry in $remainingEntries) {
+        [long]$remainingEntryBytes = Get-EntryCurrentBytes $remainingEntry
+        if ($remainingEntryBytes -gt $largestBytes) { $largestBytes = $remainingEntryBytes }
     }
-    else { 0 }
     $oldDrive = Get-DriveInfoForPath $OldPaths.StoreRoot
     $newDrive = Get-DriveInfoForPath $destinationPaths.StoreRoot
     [long]$copySpace = if ($oldDrive.Name -eq $newDrive.Name) { $largestBytes } else { $remainingBytes }
@@ -1456,6 +1504,7 @@ try {
         'Audit'   { Invoke-Audit $paths }
         'Reconcile' { Invoke-Reconcile $paths }
         'Restore' { Invoke-Restore $paths }
+        'ReleaseMapping' { Invoke-Restore $paths }
         'RelocateStore' { Invoke-RelocateStore $paths }
     }
 }

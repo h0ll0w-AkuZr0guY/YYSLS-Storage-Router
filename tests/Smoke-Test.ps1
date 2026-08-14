@@ -82,14 +82,14 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Verify -GameRoot $gameRoot -StoreRoot $storeRoot
     if ($LASTEXITCODE -ne 0) { throw '新基线的重复校验失败。' }
 
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action Restore -Execute -GameRoot $gameRoot -StoreRoot $storeRoot
-    if ($LASTEXITCODE -ne 0) { throw '恢复烟雾测试失败。' }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $router -Action ReleaseMapping -Execute -GameRoot $gameRoot -StoreRoot $storeRoot
+    if ($LASTEXITCODE -ne 0) { throw '释放扩展盘烟雾测试失败。' }
 
     $attributes = [IO.File]::GetAttributes($fixture)
     if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw '恢复后测试文件仍是重解析点。'
+        throw '释放扩展盘后测试文件仍是重解析点。'
     }
-    Write-Host '跨卷迁移、目录切换、校验、恢复烟雾测试通过。' -ForegroundColor Green
+    Write-Host '跨卷迁移、目录切换、校验、释放扩展盘烟雾测试通过。' -ForegroundColor Green
 }
 finally {
     if (Test-Path -LiteralPath $sourceRoot) { Remove-Item -LiteralPath $sourceRoot -Recurse -Force }
